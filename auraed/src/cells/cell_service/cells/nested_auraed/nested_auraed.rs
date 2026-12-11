@@ -19,37 +19,41 @@ use client::AuraeSocket;
 use clone3::Flags;
 use nix::{
     errno::Errno,
-    libc::SIGCHLD,
+    fcntl::OFlag,
+    libc::{self, SIGCHLD},
     sys::{
         signal::{Signal, Signal::SIGKILL, Signal::SIGTERM},
         wait::{WaitStatus, waitpid},
     },
-    unistd::Pid,
+    unistd::{Pid, pipe2, write},
 };
+use oci_spec::runtime::LinuxNamespaceType;
+use std::ffi::CString;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::{
-    io,
-    os::unix::process::{CommandExt, ExitStatusExt},
-    process::{Command, ExitStatus},
-};
-use tracing::{error, info, trace};
+use std::time::Duration;
+use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tracing::{error, info, trace, warn};
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct NestedAuraed {
-    process: procfs::process::Process,
-    #[allow(unused)]
-    pidfd: i32,
-    #[allow(unused)]
-    iso_ctl: IsolationControls,
+    pid: Pid,
+    pidfd: OwnedFd,
     pub client_socket: AuraeSocket,
 }
 
 impl NestedAuraed {
-    pub fn new(name: String, iso_ctl: IsolationControls) -> io::Result<Self> {
-        // Here we launch a nested auraed with the --nested flag
-        // which is used our way of "hooking" into the newly created
-        // aurae isolation zone.
-
+    pub fn new(
+        name: String,
+        iso_ctl: IsolationControls,
+        cgroup_fd: &OwnedFd,
+    ) -> io::Result<Self> {
         let auraed_runtime = AURAED_RUNTIME.get().expect("runtime");
 
         let socket_path = format!(
@@ -62,144 +66,206 @@ impl NestedAuraed {
 
         let auraed_path: PathBuf =
             auraed_runtime.auraed.clone().try_into().expect("path to auraed");
-        let mut command = Command::new(auraed_path);
 
-        let _ = command.args([
-            "--socket",
-            &socket_path,
-            "--nested", // NOTE: for now, the nested flag only signals for the code in the init module to not trigger (i.e., don't run the pid 1 code, run the non pid 1 code)
-            "--server-crt",
-            &auraed_runtime.server_crt.to_string_lossy(),
-            "--server-key",
-            &auraed_runtime.server_key.to_string_lossy(),
-            "--ca-crt",
-            &auraed_runtime.ca_crt.to_string_lossy(),
-            "--runtime-dir",
-            &auraed_runtime.runtime_dir.to_string_lossy(),
-            "--library-dir",
-            &auraed_runtime.library_dir.to_string_lossy(),
-        ]);
+        // Pre-allocate program path and argv CStrings before clone3 so the
+        // CLONE_VFORK child performs no heap allocations.
+        let program = CString::new(auraed_path.as_os_str().as_bytes())
+            .map_err(io::Error::other)?;
+        let args = [
+            program.clone(),
+            CString::new("--socket").expect("valid cstr"),
+            CString::new(socket_path).map_err(io::Error::other)?,
+            CString::new("--nested").expect("valid cstr"),
+            CString::new("--server-crt").expect("valid cstr"),
+            CString::new(auraed_runtime.server_crt.as_os_str().as_bytes())
+                .map_err(io::Error::other)?,
+            CString::new("--server-key").expect("valid cstr"),
+            CString::new(auraed_runtime.server_key.as_os_str().as_bytes())
+                .map_err(io::Error::other)?,
+            CString::new("--ca-crt").expect("valid cstr"),
+            CString::new(auraed_runtime.ca_crt.as_os_str().as_bytes())
+                .map_err(io::Error::other)?,
+            CString::new("--runtime-dir").expect("valid cstr"),
+            CString::new(auraed_runtime.runtime_dir.as_os_str().as_bytes())
+                .map_err(io::Error::other)?,
+            CString::new("--library-dir").expect("valid cstr"),
+            CString::new(auraed_runtime.library_dir.as_os_str().as_bytes())
+                .map_err(io::Error::other)?,
+        ];
+        let mut argv_ptrs: Vec<*const libc::c_char> =
+            args.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
 
-        // We have a concern that the "command" API make change/break in the future and this
-        // test is intended to help safeguard against that!
-        // We check that the command we kept has the expected number of args following the call
-        // to command.args, whose return value we ignored above.
-        assert_eq!(command.get_args().len(), 13);
+        // CLOEXEC error pipe reports child setup/execv errno back to parent.
+        let (read_fd, write_fd) = pipe2(OFlag::O_CLOEXEC)?;
 
-        // *****************************************************************
-        // ██████╗██╗      ██████╗ ███╗   ██╗███████╗██████╗
-        // ██╔════╝██║     ██╔═══██╗████╗  ██║██╔════╝╚════██╗
-        // ██║     ██║     ██║   ██║██╔██╗ ██║█████╗   █████╔╝
-        // ██║     ██║     ██║   ██║██║╚██╗██║██╔══╝   ╚═══██╗
-        // ╚██████╗███████╗╚██████╔╝██║ ╚████║███████╗██████╔╝
-        // ╚═════╝╚══════╝ ╚═════╝ ╚═╝  ╚═══╝╚══════╝╚═════╝
-        // Clone docs: https://man7.org/linux/man-pages/man2/clone.2.html
-        // *****************************************************************
-
-        // Prepare clone3 command to "execute" the nested auraed
+        // Prepare clone3 to execute the nested auraed directly inside the
+        // cell's leaf cgroup and requested namespaces.
         let mut clone = clone3::Clone3::default();
 
-        // [ Options ]
-
-        // If the child fails to start, indicate an error
-        // Set the pid file descriptor to -1
         let mut pidfd = -1;
         let _ = clone.flag_pidfd(&mut pidfd);
-
-        // We have a concern that the "clone" API changes/breaks in the future and this
-        // test is intended to help safeguard against that!
-        // We check that the clone we kept has set the first flag we set above.
         assert_eq!(clone.as_clone_args().flags, Flags::PIDFD.bits());
 
-        // Freeze the parent until the child calls execvp
+        // Spawn atomically inside the cell's leaf cgroup (`<cell>/_`).
+        // With CLONE_NEWCGROUP, the leaf becomes the child's cgroup root;
+        // child cells are allocated by the parent daemon under `<cell>/`.
+        let _ = clone.flag_into_cgroup(cgroup_fd);
+
+        // Freeze the parent until the child calls execv or _exit.
         let _ = clone.flag_vfork();
 
-        // Manage SIGCHLD for the nested process
-        // Define SIGCHLD for signal handler
+        // Manage SIGCHLD for the nested process.
         let _ = clone.exit_signal(SIGCHLD as u64);
 
-        // [ Namespaces and Isolation ]
-
         let mut isolation = Isolation::new(name);
-        isolation.setup(&iso_ctl)?;
 
-        // Always unshare the Cgroup namespace
-        let _ = clone.flag_newcgroup();
-
-        // Isolate Network
-        if iso_ctl.isolate_network {
-            let _ = clone.flag_newnet();
+        for ns in iso_ctl.namespace_types() {
+            match ns {
+                LinuxNamespaceType::Cgroup => {
+                    let _ = clone.flag_newcgroup();
+                }
+                LinuxNamespaceType::Network => {
+                    let _ = clone.flag_newnet();
+                }
+                LinuxNamespaceType::Pid => {
+                    let _ = clone.flag_newpid();
+                }
+                LinuxNamespaceType::Mount => {
+                    let _ = clone.flag_newns();
+                }
+                LinuxNamespaceType::Ipc => {
+                    let _ = clone.flag_newipc();
+                }
+                LinuxNamespaceType::Uts => {
+                    let _ = clone.flag_newuts();
+                }
+                _ => {}
+            }
         }
 
-        // Isolate Process
-        if iso_ctl.isolate_process {
-            let _ = clone.flag_newpid();
-            let _ = clone.flag_newns();
-            let _ = clone.flag_newipc();
-            let _ = clone.flag_newuts();
-        }
+        match unsafe { clone.call() } {
+            Err(e) => Err(e.into()),
+            Ok(0) => {
+                // Child: async-signal-safe path only; never unwind or return.
+                drop(read_fd);
 
-        // Execute the clone system call and create the new process with the relevant namespaces.
-        match unsafe { clone.call() }? {
-            0 => {
-                // child
-                let command = {
+                let fail_errno = if let Err(e) = isolation
+                    .isolate_process(&iso_ctl)
+                    .and_then(|()| isolation.isolate_network(&iso_ctl))
+                {
+                    e.raw_os_error().unwrap_or(libc::EIO)
+                } else {
+                    // SAFETY: `program` and `argv_ptrs` were pre-allocated
+                    // before clone3; nix::unistd::execv allocates internally.
                     unsafe {
-                        command.pre_exec(move || {
-                            isolation.isolate_process(&iso_ctl)?;
-                            isolation.isolate_network(&iso_ctl)?;
-                            Ok(())
-                        })
+                        let _ =
+                            libc::execv(program.as_ptr(), argv_ptrs.as_ptr());
                     }
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::ENOEXEC)
                 };
 
-                let e = command.exec();
-                error!("Unexpected exit from child command: {e:#?}");
-                Err(e)
+                let _ = write(&write_fd, &fail_errno.to_ne_bytes());
+                drop(write_fd);
+                // SAFETY: `_exit` terminates the vfork child without running
+                // parent atexit handlers or flushing shared stdio buffers.
+                unsafe {
+                    libc::_exit(127);
+                }
             }
-            pid => {
-                // parent
-                info!("Nested auraed running with host pid {}", pid.clone());
-                let process = procfs::process::Process::new(pid)
-                    .map_err(io::Error::other)?;
+            Ok(raw_pid) => {
+                // Parent: wrap pidfd immediately so it cannot leak.
+                let pid = Pid::from_raw(raw_pid);
+                // SAFETY: clone3 populated `pidfd` on success.
+                let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+                drop(write_fd);
+                let mut err_pipe = std::fs::File::from(read_fd);
 
-                Ok(Self { process, pidfd, iso_ctl, client_socket })
+                let mut buf = [0u8; 4];
+                let mut read_total = 0;
+                while read_total < buf.len() {
+                    match err_pipe.read(&mut buf[read_total..]) {
+                        Ok(0) => break,
+                        Ok(n) => read_total += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if read_total == buf.len() {
+                    let child_errno = i32::from_ne_bytes(buf);
+                    let _ = waitpid(pid, None);
+                    return Err(io::Error::from_raw_os_error(child_errno));
+                }
+
+                info!("Nested auraed running with host pid {}", pid);
+                Ok(Self { pid, pidfd, client_socket })
             }
         }
     }
 
-    /// Sends a graceful shutdown signal to the nested process.
-    pub fn shutdown(&mut self) -> io::Result<ExitStatus> {
-        // TODO: Here, SIGTERM works when using auraescript, but hangs(?) during unit tests.
-        //       SIGKILL, however, works. The hang is avoided if the process is not isolated.
-        //       Tests have not been done to figure out which namespace is the cause of the hang.
-        self.do_kill(Some(SIGTERM))?;
+    /// Sends a graceful shutdown signal to the nested process without blocking
+    /// the Tokio worker, escalating to `SIGKILL` after the grace period.
+    pub async fn shutdown(&mut self) -> io::Result<ExitStatus> {
+        self.do_kill(SIGTERM)?;
+
+        // Wait asynchronously for pidfd readability (process exit) up to the
+        // grace period. PID 1 in a new PID namespace ignores SIGTERM until it
+        // installs a signal handler, so escalate to SIGKILL on timeout.
+        let async_fd =
+            AsyncFd::with_interest(self.pidfd.as_raw_fd(), Interest::READABLE)?;
+        if tokio::time::timeout(SHUTDOWN_GRACE, async_fd.readable())
+            .await
+            .is_err()
+        {
+            warn!(
+                "Nested auraed pid {} did not exit after SIGTERM; escalating to SIGKILL",
+                self.pid
+            );
+            self.do_kill(SIGKILL)?;
+        }
+
         self.wait()
     }
 
     /// Sends a [SIGKILL] signal to the nested process.
     pub fn kill(&mut self) -> io::Result<ExitStatus> {
-        self.do_kill(Some(SIGKILL))?;
+        self.do_kill(SIGKILL)?;
         self.wait()
     }
 
-    fn do_kill<T: Into<Option<Signal>>>(
-        &mut self,
-        signal: T,
-    ) -> io::Result<()> {
-        let signal = signal.into();
-        let pid = Pid::from_raw(self.process.pid);
-        nix::sys::signal::kill(pid, signal)?;
+    fn do_kill(&mut self, signal: Signal) -> io::Result<()> {
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                signal as libc::c_int,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if ret == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
     fn wait(&mut self) -> io::Result<ExitStatus> {
-        let pid = Pid::from_raw(self.process.pid);
+        let pid = self.pid;
 
         let status = loop {
             match waitpid(pid, None) {
                 Ok(status) => break status,
                 Err(Errno::EINTR) => continue,
+                Err(Errno::ECHILD) => return Ok(ExitStatus::from_raw(0)),
                 Err(e) => return Err(e.into()),
             }
         };
@@ -255,6 +321,6 @@ impl NestedAuraed {
     }
 
     pub fn pid(&self) -> Pid {
-        Pid::from_raw(self.process.pid)
+        self.pid
     }
 }
