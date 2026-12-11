@@ -110,13 +110,13 @@ impl SystemRuntime for Pid1SystemRuntime {
         }
         .mount()?;
 
-        symlinkat("/proc/self/fd", None, "/dev/fd")
+        symlinkat("/proc/self/fd", nix::fcntl::AT_FDCWD, "/dev/fd")
             .map_err(FsError::FileCreationFailure)?;
-        symlinkat("/proc/self/fd/0", None, "/dev/stdin")
+        symlinkat("/proc/self/fd/0", nix::fcntl::AT_FDCWD, "/dev/stdin")
             .map_err(FsError::FileCreationFailure)?;
-        symlinkat("/proc/self/fd/1", None, "/dev/stdout")
+        symlinkat("/proc/self/fd/1", nix::fcntl::AT_FDCWD, "/dev/stdout")
             .map_err(FsError::FileCreationFailure)?;
-        symlinkat("/proc/self/fd/2", None, "/dev/stderr")
+        symlinkat("/proc/self/fd/2", nix::fcntl::AT_FDCWD, "/dev/stderr")
             .map_err(FsError::FileCreationFailure)?;
 
         MountSpec {

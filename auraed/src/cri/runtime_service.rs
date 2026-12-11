@@ -136,7 +136,7 @@ impl runtime_service_server::RuntimeService for RuntimeService {
                 .join(sandbox_id.clone());
 
             // Define the init container startup environment
-            let mut init_container = container_builder
+            let (mut init_container, _pidfd) = container_builder
                 .with_root_path(pod_path)
                 .expect("Setting pods directory")
                 .as_init(bundle_path)
