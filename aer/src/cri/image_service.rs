@@ -48,7 +48,7 @@
 // without panicking, expanding the results and copy/pasting saves time
 
 // macros::subcommand_for_dev_only!(
-//     "../api/kubernetes/cri/v1/release-1.26.proto",
+//     "../api/kubernetes/cri/v1/release-1.37.proto",
 //     kubernetes::cri,
 //     ImageService,
 // );

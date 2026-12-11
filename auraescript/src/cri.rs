@@ -46,7 +46,7 @@
 
 // TODO: macro doesn't support streaming. Does deno?
 macros::ops_generator!(
-    "../api/cri/v1/release-1.26.proto",
+    "../api/cri/v1/release-1.37.proto",
     cri,
     RuntimeService,
     ImageService,

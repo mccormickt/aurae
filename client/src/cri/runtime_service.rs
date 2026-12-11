@@ -42,4 +42,4 @@
  *                                                                            *
 \* -------------------------------------------------------------------------- */
 
-macros::service!("../api/cri/v1/release-1.26.proto", cri, RuntimeService);
+macros::service!("../api/cri/v1/release-1.37.proto", cri, RuntimeService);
