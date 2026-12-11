@@ -69,8 +69,9 @@ use crate::ebpf::{
     SignalSignalGenerateTracepointProgram, TaskstatsExitKProbeProgram,
 };
 use crate::{
-    cells::CellService, cri::oci::AuraeOCIBuilder,
-    cri::runtime_service::RuntimeService, discovery::DiscoveryService,
+    cells::CellService, cri::image_service::ImageService,
+    cri::oci::AuraeOCIBuilder, cri::runtime_service::RuntimeService,
+    cri::store::ImageStore, discovery::DiscoveryService,
     init::Context as AuraeContext, init::SocketStream,
     logging::log_channel::LogChannel, observe::ObserveService,
     spawn::spawn_auraed_oci_to,
@@ -80,12 +81,16 @@ use aurae_ebpf_shared::{ForkedProcess, ProcessExit, Signal};
 use once_cell::sync::OnceCell;
 use proto::{
     cells::cell_service_server::CellServiceServer,
-    cri::runtime_service_server::RuntimeServiceServer,
+    cri::{
+        image_service_server::ImageServiceServer,
+        runtime_service_server::RuntimeServiceServer,
+    },
     discovery::discovery_service_server::DiscoveryServiceServer,
     observe::observe_service_server::ObserveServiceServer,
     vms::vm_service_server::VmServiceServer,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::task::JoinHandle;
@@ -133,14 +138,6 @@ pub struct AuraedRuntime {
 }
 
 impl AuraedRuntime {
-    pub(crate) fn bundles_dir(&self) -> PathBuf {
-        self.runtime_dir.join("bundles")
-    }
-
-    pub(crate) fn pods_dir(&self) -> PathBuf {
-        self.runtime_dir.join("pods")
-    }
-
     pub(crate) fn default_socket_address(&self) -> PathBuf {
         self.runtime_dir.join("aurae.sock")
     }
@@ -265,10 +262,23 @@ pub async fn run(
             .set_serving::<ObserveServiceServer<ObserveService>>()
             .await;
 
-        // let pod_service = PodService::new(self.runtime_dir.clone());
-        // let pod_service_server = PodServiceServer::new(pod_service.clone());
-        // health_reporter.set_serving::<PodServiceServer<PodService>>().await;
-        let runtime_service = RuntimeService::new();
+        let image_store = Arc::new(
+            ImageStore::open(
+                runtime.library_dir.clone(),
+                runtime.runtime_dir.clone(),
+            )
+            .with_context(|| "failed to open CRI image store")?,
+        );
+        let image_service = ImageService::new(image_store.clone());
+        let image_service_server =
+            ImageServiceServer::new(image_service.clone());
+        health_reporter.set_serving::<ImageServiceServer<ImageService>>().await;
+
+        let runtime_service = RuntimeService::new(
+            image_store,
+            cell_service.clone(),
+            observe_service.clone(),
+        );
         let runtime_service_server =
             RuntimeServiceServer::new(runtime_service.clone());
         health_reporter
@@ -295,7 +305,7 @@ pub async fn run(
                 .add_service(cell_service_server)
                 .add_service(discovery_service_server)
                 .add_service(observe_service_server)
-                // .add_service(pod_service_server)
+                .add_service(image_service_server)
                 .add_service(runtime_service_server)
                 .add_service(vm_service_server)
                 .serve_with_incoming_shutdown(socket_stream, async {

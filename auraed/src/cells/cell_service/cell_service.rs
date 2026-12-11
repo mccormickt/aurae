@@ -175,6 +175,55 @@ impl CellService {
         Ok(CellServiceFreeResponse::default())
     }
 
+    /// Allocates a backing Aurae cell for a CRI pod sandbox and returns its
+    /// validated cell name, init process host PID, and relative cgroup v2 path.
+    #[tracing::instrument(skip(self))]
+    pub(crate) async fn allocate_cri_cell(
+        &self,
+        cell: Cell,
+    ) -> std::result::Result<(String, i32, std::path::PathBuf), Status> {
+        let request = ValidatedCellServiceAllocateRequest::validate(
+            CellServiceAllocateRequest { cell: Some(cell) },
+            None,
+        )?;
+        let ValidatedCellServiceAllocateRequest { cell } = request;
+        let cell_name = cell.name.clone();
+        let cell_spec = cell.into();
+
+        let mut cells = self.cells.lock().await;
+        let allocated = cells
+            .allocate(cell_name, cell_spec)
+            .await
+            .map_err(CellsServiceError::from)?;
+        let pid = allocated.pid().ok_or_else(|| {
+            Status::internal(format!(
+                "allocated cell '{}' has no process PID",
+                allocated.name()
+            ))
+        })?;
+        let name = allocated.name().to_string();
+        let cgroup_rel_path = allocated.name().as_inner().to_path_buf();
+        Ok((name, pid, cgroup_rel_path))
+    }
+
+    /// Frees a CRI pod sandbox's backing Aurae cell, succeeding idempotently
+    /// if the cell is already gone.
+    #[tracing::instrument(skip(self))]
+    pub(crate) async fn free_cri_cell(
+        &self,
+        cell_name: &str,
+    ) -> std::result::Result<(), Status> {
+        let request = ValidatedCellServiceFreeRequest::validate(
+            CellServiceFreeRequest { cell_name: cell_name.to_string() },
+            None,
+        )?;
+        let mut cells = self.cells.lock().await;
+        match cells.free(&request.cell_name).await {
+            Ok(()) | Err(CellsError::CellNotFound { .. }) => Ok(()),
+            Err(err) => Err(CellsServiceError::from(err).into()),
+        }
+    }
+
     #[tracing::instrument(skip(self))]
     pub(crate) async fn free_all(&self) -> Result<()> {
         let mut cells = self.cells.lock().await;
