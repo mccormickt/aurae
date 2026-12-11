@@ -26,6 +26,4 @@ pub enum CgroupsError {
     AddTaskToCgroup { cell_name: CellName, source: anyhow::Error },
     #[error("cgroup '{cell_name}' deletion failed: {source}")]
     DeleteCgroup { cell_name: CellName, source: anyhow::Error },
-    #[error("cgroup '{cell_name}' failed to read stats: {source}")]
-    ReadStats { cell_name: CellName, source: anyhow::Error },
 }

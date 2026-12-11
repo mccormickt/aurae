@@ -163,10 +163,7 @@ message CellGraphNode {
 // An isolation resource used to divide a system into smaller resource
 // boundaries.
 message Cell {
-  // Resource parameters for control groups (cgroups)
-  // Build on the [cgroups-rs](https://github.com/kata-containers/cgroups-rs)
-  // crate. See
-  // [examples](https://github.com/kata-containers/cgroups-rs/blob/main/tests/builder.rs)
+  // Resource parameters for cgroup v2 control groups managed via libcgroups.
   string name = 1;
 
   CpuController cpu = 2;
@@ -247,7 +244,6 @@ message MemoryController {
   // killer is invoked. Above the effective min boundary (or effective low
   // boundary if it is higher), pages are reclaimed proportionally to the
   // overage, reducing reclaim pressure for smaller overages.
-  // NOTE: unused by aurae
   optional int64 min = 1;
 
   // Best-effort memory protection. If the memory usage of a cgroup is within
@@ -262,7 +258,6 @@ message MemoryController {
   // usage of a cgroup. If a cgroup’s usage goes over the high boundary, the
   // processes of the cgroup are throttled and put under heavy reclaim
   // pressure.
-  // NOTE: unused by aurae
   optional int64 high = 3;
 
   // Memory usage hard limit. This is the final protection mechanism. If a

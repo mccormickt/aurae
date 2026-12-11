@@ -455,12 +455,7 @@ impl From<&super::cells::cgroups::memory::MemoryController>
 
 /// ### Mapping cgroup options to the Cell API
 ///
-/// Here we *only* expose options from the CgroupBuilder
-/// as our features in Aurae need them! We do not try to
-/// "map" everything as much as we start with a few small
-/// features and add as needed.
-///
-// Example builder options can be found: https://github.com/kata-containers/cgroups-rs/blob/main/tests/builder.rs
+/// Here we *only* expose cgroup v2 options as Aurae features need them.
 // Cgroup documentation: https://man7.org/linux/man-pages/man7/cgroups.7.html
 #[tonic::async_trait]
 impl cell_service_server::CellService for CellService {
