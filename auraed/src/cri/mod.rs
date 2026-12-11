@@ -45,6 +45,7 @@
 pub mod image_service;
 pub mod oci;
 pub mod runtime_service;
+pub mod store;
 
 mod error;
 mod sandbox;
