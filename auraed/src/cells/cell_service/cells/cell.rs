@@ -79,22 +79,19 @@ impl Cell {
 
         let name = self.cell_name.leaf().to_string();
 
-        let mut auraed = NestedAuraed::new(name, self.spec.iso_ctl.clone())
-            .map_err(|e| CellsError::FailedToAllocateCell {
-                cell_name: self.cell_name.clone(),
-                source: e,
-            })?;
-
-        let pid = auraed.pid();
-
-        let cgroup = match Cgroup::new(
+        let cgroup = Cgroup::create(
             self.cell_name.clone(),
             self.spec.cgroup_spec.clone(),
-            pid,
-        ) {
-            Ok(cgroup) => cgroup,
+        )
+        .map_err(|e| CellsError::AbortedAllocateCell {
+            cell_name: self.cell_name.clone(),
+            source: e,
+        })?;
+
+        let cgroup_fd = match cgroup.open_leaf_fd() {
+            Ok(fd) => fd,
             Err(e) => {
-                let _best_effort = auraed.kill();
+                let _best_effort = cgroup.delete();
                 return Err(CellsError::AbortedAllocateCell {
                     cell_name: self.cell_name.clone(),
                     source: e,
@@ -102,17 +99,27 @@ impl Cell {
             }
         };
 
-        if let Err(e) = cgroup.add_task(pid) {
-            let _best_effort = auraed.kill();
-            let _best_effort = cgroup.delete();
+        let auraed = match NestedAuraed::new(
+            name,
+            self.spec.iso_ctl.clone(),
+            &cgroup_fd,
+        ) {
+            Ok(auraed) => auraed,
+            Err(e) => {
+                let _best_effort = cgroup.delete();
+                return Err(CellsError::FailedToAllocateCell {
+                    cell_name: self.cell_name.clone(),
+                    source: e,
+                });
+            }
+        };
 
-            return Err(CellsError::AbortedAllocateCell {
-                cell_name: self.cell_name.clone(),
-                source: e,
-            });
-        }
+        let pid = auraed.pid();
 
-        info!("Attach nested Auraed pid {} to cgroup {}", pid, self.cell_name);
+        info!(
+            "Spawned nested Auraed pid {} into cgroup {}",
+            pid, self.cell_name
+        );
 
         self.state = CellState::Allocated {
             cgroup,
@@ -134,8 +141,15 @@ impl Cell {
             &mut self.state
         {
             children.broadcast_free().await;
-            Self::teardown_process_and_cgroup(&self.cell_name, cgroup, || {
-                nested_auraed.shutdown()
+            let _exit_status = nested_auraed.shutdown().await.map_err(|e| {
+                CellsError::FailedToKillCellChildren {
+                    cell_name: self.cell_name.clone(),
+                    source: e,
+                }
+            })?;
+            cgroup.delete().map_err(|e| CellsError::FailedToFreeCell {
+                cell_name: self.cell_name.clone(),
+                source: e,
             })?;
         }
 
@@ -190,6 +204,16 @@ impl Cell {
         };
 
         Some(cgroup.v2())
+    }
+
+    /// Returns the host PID of the cell's nested `auraed` process, or `None`
+    /// if the cell is not currently allocated.
+    pub(crate) fn pid(&self) -> Option<i32> {
+        let CellState::Allocated { nested_auraed, .. } = &self.state else {
+            return None;
+        };
+
+        Some(nested_auraed.pid().as_raw())
     }
 }
 

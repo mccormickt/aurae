@@ -14,14 +14,32 @@
 \* -------------------------------------------------------------------------- */
 
 use nix::libc::{c_char, setdomainname};
+use oci_spec::runtime::LinuxNamespaceType;
 use std::io;
-use std::path::PathBuf;
-use tracing::info;
 
 #[derive(Debug, Clone, Default)]
 pub struct IsolationControls {
     pub isolate_process: bool,
     pub isolate_network: bool,
+}
+
+impl IsolationControls {
+    /// Returns the OCI namespace types unshared by a cell with these controls.
+    pub fn namespace_types(&self) -> Vec<LinuxNamespaceType> {
+        let mut namespaces = vec![LinuxNamespaceType::Cgroup];
+        if self.isolate_network {
+            namespaces.push(LinuxNamespaceType::Network);
+        }
+        if self.isolate_process {
+            namespaces.extend([
+                LinuxNamespaceType::Pid,
+                LinuxNamespaceType::Mount,
+                LinuxNamespaceType::Ipc,
+                LinuxNamespaceType::Uts,
+            ]);
+        }
+        namespaces
+    }
 }
 
 #[derive(Default)]
@@ -33,26 +51,9 @@ impl Isolation {
     pub fn new(name: String) -> Isolation {
         Isolation { name }
     }
-    pub fn setup(&mut self, iso_ctl: &IsolationControls) -> io::Result<()> {
-        // The only setup we will need to do is for isolate_process at this time.
-        // We can exit quickly if we are sharing the process controls with the host.
-        if !iso_ctl.isolate_process {
-            return Ok(());
-        }
 
-        // Bind mount root:root with MS_REC and MS_PRIVATE flags
-        // We are not sharing the mounts at this point (in other words we are in a new mount namespace)
-        nix::mount::mount(
-            None::<&str>,
-            "/",
-            None::<&str>,
-            nix::mount::MsFlags::MS_PRIVATE | nix::mount::MsFlags::MS_REC,
-            None::<&str>,
-        )?;
-        info!("Isolation: Mounted root dir (/) in cell");
-        Ok(())
-    }
-
+    /// Runs inside the child's `pre_exec` hook after `clone3` has unshared the
+    /// requested namespaces. Must use only async-signal-safe operations.
     pub fn isolate_process(
         &mut self,
         iso_ctl: &IsolationControls,
@@ -61,11 +62,20 @@ impl Isolation {
             return Ok(());
         }
 
-        // Mount proc in the new pid and mount namespace
-        let target = PathBuf::from("/proc");
+        // Make mounts private inside the child's mount namespace so subsequent
+        // mounts (such as /proc) do not propagate back to the host.
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            nix::mount::MsFlags::MS_PRIVATE | nix::mount::MsFlags::MS_REC,
+            None::<&str>,
+        )?;
+
+        // Mount proc in the new pid and mount namespace without heap allocation.
         nix::mount::mount(
             Some("/proc"),
-            &target,
+            "/proc",
             Some("proc"),
             nix::mount::MsFlags::empty(),
             None::<&str>,
@@ -94,5 +104,33 @@ impl Isolation {
         }
         // Insert pre_exec network logic here
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_types_reflects_isolation_controls() {
+        let default_ctl = IsolationControls::default();
+        assert_eq!(
+            default_ctl.namespace_types(),
+            vec![LinuxNamespaceType::Cgroup]
+        );
+
+        let full_ctl =
+            IsolationControls { isolate_process: true, isolate_network: true };
+        assert_eq!(
+            full_ctl.namespace_types(),
+            vec![
+                LinuxNamespaceType::Cgroup,
+                LinuxNamespaceType::Network,
+                LinuxNamespaceType::Pid,
+                LinuxNamespaceType::Mount,
+                LinuxNamespaceType::Ipc,
+                LinuxNamespaceType::Uts,
+            ]
+        );
     }
 }

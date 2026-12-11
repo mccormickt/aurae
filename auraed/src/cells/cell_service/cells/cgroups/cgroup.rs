@@ -19,7 +19,6 @@ use crate::cells::cell_service::cells::{
 };
 use libcgroups::common::{CgroupManager, ControllerOpt, DEFAULT_CGROUP_ROOT};
 use libcgroups::v2;
-use nix::unistd::Pid;
 use oci_spec::runtime::{
     LinuxCpuBuilder, LinuxMemoryBuilder, LinuxResources, LinuxResourcesBuilder,
 };
@@ -45,19 +44,6 @@ impl fmt::Debug for Cgroup {
 }
 
 impl Cgroup {
-    pub fn new(
-        cell_name: CellName,
-        spec: CgroupSpec,
-        nested_auraed_pid: Pid,
-    ) -> Result<Self> {
-        let cgroup = Self::create(cell_name, spec)?;
-        if let Err(e) = cgroup.add_task(nested_auraed_pid) {
-            let _ = cgroup.delete();
-            return Err(e);
-        }
-        Ok(cgroup)
-    }
-
     /// Creates the non-leaf and leaf cgroup v2 directories, enables subtree
     /// controllers along the path, and applies resource limits before any
     /// process is spawned into the leaf.
@@ -89,11 +75,12 @@ impl Cgroup {
         let leaf_abs_path = root.join(get_leaf_path(&cell_name));
 
         // Enable available controllers on root and any existing parent cells.
-        enable_ancestors_subtree_control(root, cell_name.as_inner())
-            .map_err(|e| CgroupsError::CreateCgroup {
+        enable_ancestors_subtree_control(root, cell_name.as_inner()).map_err(
+            |e| CgroupsError::CreateCgroup {
                 cell_name: cell_name.clone(),
                 source: e.into(),
-            })?;
+            },
+        )?;
 
         // Use create_dir (not create_dir_all) so an existing cgroup fails cleanly
         // and is never removed on rollback.
@@ -144,13 +131,6 @@ impl Cgroup {
             }
         })?;
         Ok(file.into())
-    }
-
-    pub fn add_task(&self, pid: Pid) -> Result<()> {
-        self.leaf.add_task(pid).map_err(|e| CgroupsError::AddTaskToCgroup {
-            cell_name: self.cell_name.clone(),
-            source: e.into(),
-        })
     }
 
     pub fn delete(&self) -> Result<()> {
@@ -225,9 +205,8 @@ fn build_linux_resources(
     // oci_spec combines cpu and cpuset under LinuxCpu.
     // cpu.weight (1..=10_000) is written via `unified` rather than OCI `shares`
     // (2..=262_144) to avoid libcgroups's v1-to-v2 quadratic conversion.
-    let has_cpu_quota_or_period = cpu
-        .as_ref()
-        .is_some_and(|c| c.max.is_some() || c.period.is_some());
+    let has_cpu_quota_or_period =
+        cpu.as_ref().is_some_and(|c| c.max.is_some() || c.period.is_some());
     if let Some(weight) = cpu.as_ref().and_then(|c| c.weight) {
         let _ = unified
             .insert("cpu.weight".to_string(), weight.into_inner().to_string());
@@ -254,12 +233,11 @@ fn build_linux_resources(
             }
         }
 
-        let cpu_res = cpu_builder.build().map_err(|e| {
-            CgroupsError::CreateCgroup {
+        let cpu_res =
+            cpu_builder.build().map_err(|e| CgroupsError::CreateCgroup {
                 cell_name: cell_name.clone(),
                 source: e.into(),
-            }
-        })?;
+            })?;
         builder = builder.cpu(cpu_res);
     }
 
@@ -353,14 +331,8 @@ mod tests {
         assert_eq!(mem.limit(), Some(8192));
 
         let unified = resources.unified().as_ref().expect("unified section");
-        assert_eq!(
-            unified.get("cpu.weight").map(String::as_str),
-            Some("500")
-        );
-        assert_eq!(
-            unified.get("memory.min").map(String::as_str),
-            Some("1024")
-        );
+        assert_eq!(unified.get("cpu.weight").map(String::as_str), Some("500"));
+        assert_eq!(unified.get("memory.min").map(String::as_str), Some("1024"));
         assert_eq!(
             unified.get("memory.high").map(String::as_str),
             Some("4096")

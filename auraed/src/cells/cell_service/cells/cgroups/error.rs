@@ -22,8 +22,6 @@ pub type Result<T> = std::result::Result<T, CgroupsError>;
 pub enum CgroupsError {
     #[error("cgroup '{cell_name}' creation failed: {source}")]
     CreateCgroup { cell_name: CellName, source: anyhow::Error },
-    #[error("cgroup '{cell_name}' failed to add task: {source}")]
-    AddTaskToCgroup { cell_name: CellName, source: anyhow::Error },
     #[error("cgroup '{cell_name}' deletion failed: {source}")]
     DeleteCgroup { cell_name: CellName, source: anyhow::Error },
 }
