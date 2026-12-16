@@ -16,4 +16,8 @@
 //! Local OCI image metadata and storage.
 
 pub mod error;
+pub mod layer;
 pub mod metadata;
+
+#[cfg(test)]
+mod tests;

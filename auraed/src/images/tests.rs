@@ -1,0 +1,677 @@
+/* -------------------------------------------------------------------------- *\
+ *                |   █████╗ ██╗   ██╗██████╗  █████╗ ███████╗ |              *
+ *                |  ██╔══██╗██║   ██║██╔══██╗██╔══██╗██╔════╝ |              *
+ *                |  ███████║██║   ██║██████╔╝███████║█████╗   |              *
+ *                |  ██╔══██╗██║   ██║██╔══██╗██╔══██╗██╔══╝   |              *
+ *                |  ██║  ██║╚██████╔╝██║  ██║██║  ██║███████╗ |              *
+ *                |  ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝ |              *
+ *                +--------------------------------------------+              *
+ *                                                                            *
+ *                         Distributed Systems Runtime                        *
+ * -------------------------------------------------------------------------- *
+ * Copyright 2022 - 2024, the aurae contributors                              *
+ * SPDX-License-Identifier: Apache-2.0                                        *
+\* -------------------------------------------------------------------------- */
+
+use super::error::{StoreError, StoreResult};
+use super::metadata::sha256_digest;
+use crate::images::layer::{
+    KernelOverlayWhiteoutHandler, LayerCompression, WhiteoutHandler,
+    extract_layer_stream, extract_layer_stream_with_whiteout_handler,
+};
+use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
+use pathrs::Root;
+use std::io::Cursor;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tar_framing::header::{
+    CHECKSUM_RANGE, GID_RANGE, IDENTITY_RANGE, LINK_NAME_RANGE, MODE_RANGE,
+    MTIME_RANGE, NAME_RANGE, SIZE_RANGE, TYPEFLAG_OFFSET, UID_RANGE,
+    USTAR_IDENTITY,
+};
+use tar_framing::{BLOCK_SIZE, Block, PaxKeyword};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+struct TarEntrySpec<'a> {
+    path: &'a str,
+    typeflag: u8,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    linkname: &'a str,
+    payload: &'a [u8],
+    pax_records: Vec<(PaxKeyword, Vec<u8>)>,
+}
+
+impl<'a> TarEntrySpec<'a> {
+    fn file(path: &'a str, payload: &'a [u8]) -> Self {
+        Self {
+            path,
+            typeflag: b'0',
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1_700_000_000,
+            linkname: "",
+            payload,
+            pax_records: Vec::new(),
+        }
+    }
+
+    fn dir(path: &'a str, mode: u32) -> Self {
+        Self {
+            path,
+            typeflag: b'5',
+            mode,
+            uid: 0,
+            gid: 0,
+            mtime: 1_700_000_000,
+            linkname: "",
+            payload: &[],
+            pax_records: Vec::new(),
+        }
+    }
+
+    fn symlink(path: &'a str, target: &'a str) -> Self {
+        Self {
+            path,
+            typeflag: b'2',
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            mtime: 1_700_000_000,
+            linkname: target,
+            payload: &[],
+            pax_records: Vec::new(),
+        }
+    }
+
+    fn hardlink(path: &'a str, target: &'a str) -> Self {
+        Self {
+            path,
+            typeflag: b'1',
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1_700_000_000,
+            linkname: target,
+            payload: &[],
+            pax_records: Vec::new(),
+        }
+    }
+
+    fn fifo(path: &'a str, mode: u32) -> Self {
+        Self {
+            path,
+            typeflag: b'6',
+            mode,
+            uid: 0,
+            gid: 0,
+            mtime: 1_700_000_000,
+            linkname: "",
+            payload: &[],
+            pax_records: Vec::new(),
+        }
+    }
+}
+
+fn write_octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let encoded = format!("{value:0width$o}\0");
+    assert_eq!(encoded.len(), field.len());
+    field.copy_from_slice(encoded.as_bytes());
+}
+
+fn build_ustar_block_from_spec(
+    entry: &TarEntrySpec<'_>,
+    name_override: Option<&str>,
+    typeflag_override: Option<u8>,
+    size_override: Option<u64>,
+    linkname_override: Option<&str>,
+) -> Block {
+    let name = name_override.unwrap_or(entry.path);
+    let typeflag = typeflag_override.unwrap_or(entry.typeflag);
+    let size = size_override.unwrap_or(entry.payload.len() as u64);
+    let linkname = linkname_override.unwrap_or(entry.linkname);
+
+    let mut block: Block = [0u8; BLOCK_SIZE];
+    let name_bytes = name.as_bytes();
+    let copy_name = name_bytes.len().min(NAME_RANGE.len());
+    block[NAME_RANGE.start..NAME_RANGE.start + copy_name]
+        .copy_from_slice(&name_bytes[..copy_name]);
+
+    write_octal(&mut block[MODE_RANGE], u64::from(entry.mode));
+    write_octal(&mut block[UID_RANGE], u64::from(entry.uid));
+    write_octal(&mut block[GID_RANGE], u64::from(entry.gid));
+    write_octal(&mut block[SIZE_RANGE], size);
+    write_octal(&mut block[MTIME_RANGE], entry.mtime);
+    block[TYPEFLAG_OFFSET] = typeflag;
+
+    let link_bytes = linkname.as_bytes();
+    let copy_link = link_bytes.len().min(LINK_NAME_RANGE.len());
+    block[LINK_NAME_RANGE.start..LINK_NAME_RANGE.start + copy_link]
+        .copy_from_slice(&link_bytes[..copy_link]);
+
+    block[IDENTITY_RANGE].copy_from_slice(USTAR_IDENTITY);
+    block[CHECKSUM_RANGE].fill(b' ');
+    let sum: u64 = block.iter().map(|b| u64::from(*b)).sum();
+    let checksum_str = format!("{sum:06o}\0 ");
+    block[CHECKSUM_RANGE].copy_from_slice(checksum_str.as_bytes());
+    block
+}
+
+fn append_padded(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(data);
+    let rem = data.len() % BLOCK_SIZE;
+    if rem != 0 {
+        out.resize(out.len() + (BLOCK_SIZE - rem), 0);
+    }
+}
+
+fn build_tar_archive(entries: &[TarEntrySpec<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.pax_records.is_empty() {
+            let mut pax_payload = Vec::new();
+            for (keyword, value) in &entry.pax_records {
+                tar_framing::write::append_pax_record(
+                    &mut pax_payload,
+                    keyword,
+                    value,
+                )
+                .expect("valid pax record");
+            }
+            let pax_name = format!("PaxHeaders/{idx}");
+            let pax_header = build_ustar_block_from_spec(
+                entry,
+                Some(&pax_name),
+                Some(b'x'),
+                Some(pax_payload.len() as u64),
+                Some(""),
+            );
+            out.extend_from_slice(&pax_header);
+            append_padded(&mut out, &pax_payload);
+        }
+
+        let header = build_ustar_block_from_spec(entry, None, None, None, None);
+        out.extend_from_slice(&header);
+        append_padded(&mut out, entry.payload);
+    }
+    // Standard two-block EOF marker plus trailing zero block.
+    out.resize(out.len() + BLOCK_SIZE * 3, 0);
+    out
+}
+
+async fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut encoder = GzipEncoder::new(Vec::new());
+    encoder.write_all(raw).await.expect("gzip write");
+    encoder.shutdown().await.expect("gzip shutdown");
+    encoder.into_inner()
+}
+
+async fn zstd_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut encoder = ZstdEncoder::new(Vec::new());
+    encoder.write_all(raw).await.expect("zstd write");
+    encoder.shutdown().await.expect("zstd shutdown");
+    encoder.into_inner()
+}
+
+struct RecordingWhiteoutHandler {
+    whiteouts: Mutex<Vec<PathBuf>>,
+    opaque_dirs: Mutex<Vec<PathBuf>>,
+}
+
+impl RecordingWhiteoutHandler {
+    fn new() -> Self {
+        Self {
+            whiteouts: Mutex::new(Vec::new()),
+            opaque_dirs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl WhiteoutHandler for RecordingWhiteoutHandler {
+    fn create_whiteout(
+        &self,
+        _root: &Root,
+        target_rel: &Path,
+    ) -> StoreResult<()> {
+        self.whiteouts.lock().expect("lock").push(target_rel.to_path_buf());
+        Ok(())
+    }
+
+    fn mark_opaque_dir(&self, root: &Root, dir_rel: &Path) -> StoreResult<()> {
+        self.opaque_dirs.lock().expect("lock").push(dir_rel.to_path_buf());
+        KernelOverlayWhiteoutHandler.mark_opaque_dir(root, dir_rel)
+    }
+}
+
+#[tokio::test]
+async fn extract_layer_preserves_files_modes_symlinks_hardlinks_mtime_and_xattrs()
+ {
+    let temp = TempDir::new().expect("tempdir");
+    let dest_fs = temp.path().join("fs");
+
+    let mut xattr_file = TarEntrySpec::file("bin/app", b"hello-aurae");
+    xattr_file.mode = 0o755;
+    xattr_file.mtime = 1_700_000_123;
+    xattr_file.pax_records.push((
+        PaxKeyword::Vendor {
+            vendor: "SCHILY".into(),
+            name: "xattr.user.aurae_test".into(),
+        },
+        b"verified-xattr".to_vec(),
+    ));
+
+    let mut readonly_dir = TarEntrySpec::dir("readonly/", 0o555);
+    readonly_dir.mtime = 1_700_000_456;
+    let inner_file = TarEntrySpec::file("readonly/inside.txt", b"ok");
+    let abs_symlink = TarEntrySpec::symlink("bin/sh", "/bin/busybox");
+    let rel_symlink = TarEntrySpec::symlink("lib/current", "../bin/app");
+    let hardlink = TarEntrySpec::hardlink("bin/app-link", "./bin/app");
+    let fifo = TarEntrySpec::fifo("run/pipe", 0o640);
+
+    let tar_bytes = build_tar_archive(&[
+        TarEntrySpec::dir(".", 0o755),
+        TarEntrySpec::dir("bin/", 0o755),
+        xattr_file,
+        abs_symlink,
+        rel_symlink,
+        hardlink,
+        readonly_dir,
+        inner_file,
+        fifo,
+    ]);
+
+    let expected_diff_id = sha256_digest(&tar_bytes);
+    let gz_bytes = gzip_bytes(&tar_bytes).await;
+    let expected_compressed = sha256_digest(&gz_bytes);
+
+    let stats = extract_layer_stream(
+        Cursor::new(gz_bytes.clone()),
+        LayerCompression::Gzip,
+        Some(&expected_compressed),
+        Some(&expected_diff_id),
+        &dest_fs,
+    )
+    .await
+    .expect("gzip layer extraction succeeds");
+
+    assert_eq!(stats.compressed_digest, expected_compressed);
+    assert_eq!(stats.diff_id, expected_diff_id);
+    assert_eq!(stats.compressed_size, gz_bytes.len() as u64);
+    assert_eq!(stats.uncompressed_size, tar_bytes.len() as u64);
+    assert_eq!(stats.unpacked_bytes, 13);
+
+    let app_path = dest_fs.join("bin/app");
+    let app_link_path = dest_fs.join("bin/app-link");
+    assert_eq!(std::fs::read(&app_path).expect("read app"), b"hello-aurae");
+    let app_meta = std::fs::symlink_metadata(&app_path).expect("stat app");
+    let link_meta =
+        std::fs::symlink_metadata(&app_link_path).expect("stat hardlink");
+    assert_eq!(app_meta.permissions().mode() & 0o7777, 0o755);
+    assert_eq!(app_meta.mtime(), 1_700_000_123);
+    assert_eq!(app_meta.ino(), link_meta.ino());
+
+    // Absolute and relative symlinks must be preserved verbatim.
+    assert_eq!(
+        std::fs::read_link(dest_fs.join("bin/sh")).expect("readlink abs"),
+        PathBuf::from("/bin/busybox")
+    );
+    assert_eq!(
+        std::fs::read_link(dest_fs.join("lib/current")).expect("readlink rel"),
+        PathBuf::from("../bin/app")
+    );
+
+    // Read-only directory must have accepted its child and restored mode 0o555 + mtime.
+    let ro_dir = dest_fs.join("readonly");
+    assert_eq!(
+        std::fs::read(ro_dir.join("inside.txt")).expect("read inside"),
+        b"ok"
+    );
+    let ro_meta = std::fs::symlink_metadata(&ro_dir).expect("stat ro");
+    assert_eq!(ro_meta.permissions().mode() & 0o7777, 0o555);
+    assert_eq!(ro_meta.mtime(), 1_700_000_456);
+    // Restore owner write bit so TempDir cleanup succeeds when unprivileged.
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("restore perms for cleanup");
+
+    // FIFO preserved.
+    let fifo_meta =
+        std::fs::symlink_metadata(dest_fs.join("run/pipe")).expect("fifo");
+    assert!(fifo_meta.file_type().is_fifo());
+
+    // PAX SCHILY.xattr.user.* preserved when backing filesystem supports user xattrs.
+    if let Ok(Some(val)) = xattr::get(&app_path, "user.aurae_test") {
+        assert_eq!(val, b"verified-xattr");
+    }
+}
+
+#[tokio::test]
+async fn extract_layer_supports_zstd_and_uncompressed_and_rejects_digest_mismatch()
+ {
+    let tar_bytes = build_tar_archive(&[TarEntrySpec::file(
+        "etc/greeting",
+        b"zstd-payload",
+    )]);
+    let diff_id = sha256_digest(&tar_bytes);
+    let zst_bytes = zstd_bytes(&tar_bytes).await;
+    let zst_digest = sha256_digest(&zst_bytes);
+
+    let temp = TempDir::new().expect("tempdir");
+    let zst_fs = temp.path().join("zst");
+    let stats = extract_layer_stream(
+        Cursor::new(zst_bytes.clone()),
+        LayerCompression::Zstd,
+        Some(&zst_digest),
+        Some(&diff_id),
+        &zst_fs,
+    )
+    .await
+    .expect("zstd extraction succeeds");
+    assert_eq!(stats.diff_id, diff_id);
+    assert_eq!(
+        std::fs::read(zst_fs.join("etc/greeting")).expect("read"),
+        b"zstd-payload"
+    );
+
+    let raw_fs = temp.path().join("raw");
+    let raw_stats = extract_layer_stream(
+        Cursor::new(tar_bytes.clone()),
+        LayerCompression::Uncompressed,
+        Some(&diff_id),
+        Some(&diff_id),
+        &raw_fs,
+    )
+    .await
+    .expect("uncompressed extraction succeeds");
+    assert_eq!(raw_stats.compressed_digest, diff_id);
+
+    // Wrong compressed digest must fail.
+    let bad_digest = format!("sha256:{}", "0".repeat(64));
+    let err = extract_layer_stream(
+        Cursor::new(zst_bytes),
+        LayerCompression::Zstd,
+        Some(&bad_digest),
+        Some(&diff_id),
+        &temp.path().join("bad_comp"),
+    )
+    .await
+    .expect_err("compressed mismatch must error");
+    assert!(matches!(
+        err,
+        StoreError::DigestMismatch { kind: "compressed layer", .. }
+    ));
+
+    // Wrong uncompressed diff_id must fail.
+    let err = extract_layer_stream(
+        Cursor::new(tar_bytes),
+        LayerCompression::Uncompressed,
+        None,
+        Some(&bad_digest),
+        &temp.path().join("bad_diff"),
+    )
+    .await
+    .expect_err("diff_id mismatch must error");
+    assert!(matches!(
+        err,
+        StoreError::DigestMismatch { kind: "uncompressed diff_id", .. }
+    ));
+}
+
+#[tokio::test]
+async fn extract_layer_rejects_traversal_and_confines_symlinks() {
+    let temp = TempDir::new().expect("tempdir");
+
+    // Direct `../` member path traversal.
+    let traversal_tar =
+        build_tar_archive(&[TarEntrySpec::file("../escaped.txt", b"nope")]);
+    let err = extract_layer_stream(
+        Cursor::new(traversal_tar),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &temp.path().join("case1"),
+    )
+    .await
+    .expect_err("parent traversal must be rejected");
+    assert!(matches!(err, StoreError::PathSecurity { .. }));
+
+    // Nested `a/../../escaped` traversal.
+    let nested_tar = build_tar_archive(&[TarEntrySpec::file(
+        "a/../../escaped.txt",
+        b"nope",
+    )]);
+    let err = extract_layer_stream(
+        Cursor::new(nested_tar),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &temp.path().join("case2"),
+    )
+    .await
+    .expect_err("nested traversal must be rejected");
+    assert!(matches!(err, StoreError::PathSecurity { .. }));
+
+    // Hardlink target traversal.
+    let hardlink_tar = build_tar_archive(&[TarEntrySpec::hardlink(
+        "bin/evil",
+        "../../etc/passwd",
+    )]);
+    let err = extract_layer_stream(
+        Cursor::new(hardlink_tar),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &temp.path().join("case3"),
+    )
+    .await
+    .expect_err("hardlink traversal must be rejected");
+    assert!(matches!(err, StoreError::PathSecurity { .. }));
+
+    // Symlink pointing outside root must never write outside layer root.
+    let outside_dir = temp.path().join("host_outside");
+    std::fs::create_dir_all(&outside_dir).expect("outside dir");
+    let outside_target = outside_dir.to_string_lossy().into_owned();
+    let symlink_escape_tar = build_tar_archive(&[
+        TarEntrySpec::symlink("escape", &outside_target),
+        TarEntrySpec::file("escape/pwned.txt", b"should-not-escape"),
+    ]);
+    let case4_fs = temp.path().join("case4");
+    let _ = extract_layer_stream(
+        Cursor::new(symlink_escape_tar),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &case4_fs,
+    )
+    .await;
+    assert!(
+        !outside_dir.join("pwned.txt").exists(),
+        "symlink write must never escape layer root"
+    );
+
+    // Overwriting a leaf symlink with a regular file replaces the symlink instead of following it.
+    let victim_file = outside_dir.join("victim.txt");
+    std::fs::write(&victim_file, b"untouched").expect("victim");
+    let victim_target = victim_file.to_string_lossy().into_owned();
+    let leaf_overwrite_tar = build_tar_archive(&[
+        TarEntrySpec::symlink("etc/target", &victim_target),
+        TarEntrySpec::file("etc/target", b"replaced-in-layer"),
+    ]);
+    let case5_fs = temp.path().join("case5");
+    let _ = extract_layer_stream(
+        Cursor::new(leaf_overwrite_tar),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &case5_fs,
+    )
+    .await
+    .expect("leaf replacement succeeds");
+    assert_eq!(std::fs::read(&victim_file).expect("victim"), b"untouched");
+    assert_eq!(
+        std::fs::read(case5_fs.join("etc/target")).expect("layer file"),
+        b"replaced-in-layer"
+    );
+}
+
+#[tokio::test]
+async fn extract_layer_handles_whiteouts_and_opaque_dirs() {
+    let temp = TempDir::new().expect("tempdir");
+    let dest_fs = temp.path().join("whiteout_fs");
+
+    let tar_bytes = build_tar_archive(&[
+        TarEntrySpec::dir("etc/", 0o755),
+        TarEntrySpec::file("etc/.wh..wh..opq", b""),
+        TarEntrySpec::file("etc/.wh..wh.aufs", b""),
+        TarEntrySpec::file("etc/old.conf", b"stale"),
+        TarEntrySpec::file("etc/.wh.old.conf", b""),
+        TarEntrySpec::file("etc/new.conf", b"fresh"),
+    ]);
+
+    let recorder = RecordingWhiteoutHandler::new();
+    let _ = extract_layer_stream_with_whiteout_handler(
+        Cursor::new(tar_bytes),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &dest_fs,
+        &recorder,
+    )
+    .await
+    .expect("whiteout extraction succeeds");
+
+    // Marker files must never exist on disk.
+    assert!(!dest_fs.join("etc/.wh..wh..opq").exists());
+    assert!(!dest_fs.join("etc/.wh..wh.aufs").exists());
+    assert!(!dest_fs.join("etc/.wh.old.conf").exists());
+    assert!(!dest_fs.join("etc/old.conf").exists());
+    assert_eq!(
+        std::fs::read(dest_fs.join("etc/new.conf")).expect("new.conf"),
+        b"fresh"
+    );
+
+    assert_eq!(
+        *recorder.whiteouts.lock().expect("lock"),
+        vec![PathBuf::from("etc/old.conf")]
+    );
+    assert_eq!(
+        *recorder.opaque_dirs.lock().expect("lock"),
+        vec![PathBuf::from("etc")]
+    );
+
+    let etc_dir = dest_fs.join("etc");
+    let trusted = xattr::get(&etc_dir, "trusted.overlay.opaque").ok().flatten();
+    let user = xattr::get(&etc_dir, "user.overlay.opaque").ok().flatten();
+    assert!(
+        trusted.as_deref() == Some(b"y") || user.as_deref() == Some(b"y"),
+        "opaque xattr should be set on etc directory"
+    );
+
+    // Also test KernelOverlayWhiteoutHandler directly: Linux 5.8+ and root allow
+    // creating char(0, 0) whiteout devices; older unprivileged kernels return EPERM.
+    let kernel_fs = temp.path().join("kernel_whiteout");
+    let single_wh =
+        build_tar_archive(&[TarEntrySpec::file("dir/.wh.gone", b"")]);
+    let kernel_res = extract_layer_stream(
+        Cursor::new(single_wh),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &kernel_fs,
+    )
+    .await;
+    match kernel_res {
+        Ok(_) => {
+            let meta = std::fs::symlink_metadata(kernel_fs.join("dir/gone"))
+                .expect("char device");
+            assert!(meta.file_type().is_char_device());
+            assert_eq!(meta.rdev(), 0);
+        }
+        Err(_) => {
+            assert!(
+                !nix::unistd::geteuid().is_root(),
+                "root mknod whiteout must succeed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn extract_layer_preserves_setuid_and_prunes_replaced_directories() {
+    let temp = TempDir::new().expect("tempdir");
+    let dest_fs = temp.path().join("fs");
+
+    let mut setuid_bin = TarEntrySpec::file("usr/bin/su", b"su-binary");
+    setuid_bin.mode = 0o4755;
+
+    let mut victim_target = TarEntrySpec::dir("victim_target/", 0o755);
+    victim_target.mtime = 1_700_000_222;
+
+    let mut sym_dir = TarEntrySpec::dir("sym_dir/", 0o500);
+    sym_dir.mtime = 1_700_000_999;
+
+    let tar_bytes = build_tar_archive(&[
+        TarEntrySpec::dir("usr/", 0o755),
+        TarEntrySpec::dir("usr/bin/", 0o755),
+        setuid_bin,
+        // Directory with nested child later replaced by a regular file.
+        TarEntrySpec::dir("replaced_by_file/", 0o750),
+        TarEntrySpec::dir("replaced_by_file/nested/", 0o555),
+        TarEntrySpec::file("replaced_by_file/nested/old.txt", b"old"),
+        TarEntrySpec::file("replaced_by_file", b"now-a-file"),
+        // Directory later replaced by a symlink pointing to another directory in root.
+        victim_target,
+        sym_dir,
+        TarEntrySpec::dir("sym_dir/child/", 0o555),
+        TarEntrySpec::symlink("sym_dir", "victim_target"),
+        // Directory later removed by a whiteout entry.
+        TarEntrySpec::dir("wh_dir/", 0o555),
+        TarEntrySpec::dir("wh_dir/sub/", 0o555),
+        TarEntrySpec::file(".wh.wh_dir", b""),
+    ]);
+
+    let recorder = RecordingWhiteoutHandler::new();
+    let _ = extract_layer_stream_with_whiteout_handler(
+        Cursor::new(tar_bytes),
+        LayerCompression::Uncompressed,
+        None,
+        None,
+        &dest_fs,
+        &recorder,
+    )
+    .await
+    .expect("extraction with replaced directories succeeds");
+
+    // Verify setuid bit (0o4755) is preserved.
+    let su_meta =
+        std::fs::symlink_metadata(dest_fs.join("usr/bin/su")).expect("stat su");
+    assert_eq!(su_meta.permissions().mode() & 0o7777, 0o4755);
+
+    // Verify directory replaced by regular file is now a regular file.
+    assert_eq!(
+        std::fs::read(dest_fs.join("replaced_by_file")).expect("read file"),
+        b"now-a-file"
+    );
+
+    // Verify directory replaced by symlink did not clobber victim_target's mode or mtime.
+    assert_eq!(
+        std::fs::read_link(dest_fs.join("sym_dir")).expect("readlink"),
+        PathBuf::from("victim_target")
+    );
+    let victim_meta = std::fs::symlink_metadata(dest_fs.join("victim_target"))
+        .expect("stat victim_target");
+    assert_eq!(victim_meta.permissions().mode() & 0o7777, 0o755);
+    assert_eq!(victim_meta.mtime(), 1_700_000_222);
+
+    // Verify whiteout directory was removed and recorded.
+    assert!(!dest_fs.join("wh_dir").exists());
+    assert_eq!(
+        *recorder.whiteouts.lock().expect("lock"),
+        vec![PathBuf::from("wh_dir")]
+    );
+}
