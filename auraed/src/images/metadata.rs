@@ -232,6 +232,17 @@ pub struct FsUsage {
     pub inodes_used: u64,
 }
 
+/// Outcome of removing an image reference from `ImageIndex`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalOutcome {
+    /// Whether any image or tag entry matched and was modified.
+    pub removed: bool,
+    /// Layer `diff_id`s no longer referenced by any remaining image.
+    pub unreferenced_diff_ids: Vec<String>,
+    /// Blob digests (manifests and configs) no longer referenced by any remaining image.
+    pub unreferenced_blobs: Vec<String>,
+}
+
 /// Persistent OCI image index serialized to `<library_dir>/cri/images/index.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImageIndex {
@@ -365,6 +376,100 @@ impl ImageIndex {
             }
             None => self.images.values().cloned().collect(),
         }
+    }
+    /// Removes an image or tag reference and reports unreferenced layers and blobs for GC.
+    ///
+    /// Removing by tag untags only that tag when other tags still reference the same image ID.
+    /// Removing by image ID, manifest digest, or the last remaining tag deletes the image record.
+    pub fn remove_by_ref(&mut self, image_ref: &str) -> RemovalOutcome {
+        let Some(target) = self.find_by_ref(image_ref).cloned() else {
+            return RemovalOutcome {
+                removed: false,
+                unreferenced_diff_ids: Vec::new(),
+                unreferenced_blobs: Vec::new(),
+            };
+        };
+
+        let trimmed = image_ref.trim();
+        let normalized = normalize_reference_for_lookup(trimmed);
+        let matched_by_id = target.id == trimmed
+            || target.manifest_digest == trimmed
+            || target
+                .manifest_list_digest
+                .as_deref()
+                .is_some_and(|d| d == trimmed)
+            || format!("sha256:{trimmed}") == target.id;
+
+        if !matched_by_id && let Some(entry) = self.images.get_mut(&target.id) {
+            let before = entry.repo_tags.len();
+            entry.repo_tags.retain(|t| {
+                t != trimmed && normalized.as_deref().is_none_or(|n| t != n)
+            });
+            if entry.repo_tags.len() < before && !entry.repo_tags.is_empty() {
+                return RemovalOutcome {
+                    removed: true,
+                    unreferenced_diff_ids: Vec::new(),
+                    unreferenced_blobs: Vec::new(),
+                };
+            }
+        }
+
+        let _ = self.images.remove(&target.id);
+
+        let unreferenced_diff_ids = self.unreferenced_layers(&target.diff_ids);
+        let mut candidate_blobs =
+            vec![target.manifest_digest, target.config_digest];
+        if let Some(list_digest) = target.manifest_list_digest {
+            candidate_blobs.push(list_digest);
+        }
+        let unreferenced_blobs = self.unreferenced_blobs(&candidate_blobs);
+
+        RemovalOutcome {
+            removed: true,
+            unreferenced_diff_ids,
+            unreferenced_blobs,
+        }
+    }
+
+    /// Returns all `diff_id`s from `candidates` no longer referenced by any remaining image.
+    pub fn unreferenced_layers(&self, candidates: &[String]) -> Vec<String> {
+        let referenced: BTreeSet<&str> = self
+            .images
+            .values()
+            .flat_map(|img| img.diff_ids.iter().map(String::as_str))
+            .collect();
+
+        let mut seen = BTreeSet::new();
+        candidates
+            .iter()
+            .filter(|diff_id| {
+                !referenced.contains(diff_id.as_str())
+                    && seen.insert(diff_id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all blob digests from `candidates` no longer referenced by any remaining image.
+    pub fn unreferenced_blobs(&self, candidates: &[String]) -> Vec<String> {
+        let mut referenced: BTreeSet<&str> = BTreeSet::new();
+        for img in self.images.values() {
+            let _ = referenced.insert(img.manifest_digest.as_str());
+            let _ = referenced.insert(img.config_digest.as_str());
+            if let Some(list_digest) = img.manifest_list_digest.as_deref() {
+                let _ = referenced.insert(list_digest);
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        candidates
+            .iter()
+            .filter(|digest| {
+                !referenced.contains(digest.as_str())
+                    && seen.insert(digest.as_str())
+            })
+            .cloned()
+            .collect()
     }
 }
 

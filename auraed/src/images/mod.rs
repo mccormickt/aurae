@@ -19,15 +19,15 @@ pub mod error;
 pub mod layer;
 pub mod metadata;
 pub mod pull;
+
 #[cfg(test)]
 mod tests;
-
 use self::error::{StoreError, StoreResult};
 #[cfg(test)]
 use self::metadata::sha256_digest;
 use self::metadata::{
     FsUsage, ImageIndex, ImageRecord, LayerMeta, StoreLayout,
-    atomic_write_bytes,
+    atomic_write_bytes, remove_tree_if_exists,
 };
 use self::pull::{
     OciClientFactory, default_oci_client_config, ensure_layer_unpacked,
@@ -299,6 +299,34 @@ impl ImageStore {
         Ok(Some((record, config)))
     }
 
+    /// Removes an image or tag from the index and garbage-collects unreferenced layers and blobs.
+    ///
+    /// Returns `Ok(true)` if an entry matched and was removed, or `Ok(false)` if not found.
+    pub async fn remove_image(&self, image_ref: &str) -> StoreResult<bool> {
+        let _gc_guard = self.gc_lock.write().await;
+        let outcome = {
+            let mut index = self.index.write().await;
+            let outcome = index.remove_by_ref(image_ref);
+            if !outcome.removed {
+                return Ok(false);
+            }
+            index.save(&self.layout.index_path()).await?;
+            outcome
+        };
+
+        for diff_id in &outcome.unreferenced_diff_ids {
+            let layer_dir = self.layout.layer_dir(diff_id)?;
+            remove_tree_if_exists(&layer_dir).await?;
+        }
+
+        for digest in &outcome.unreferenced_blobs {
+            let blob_path = self.layout.blob_path(digest)?;
+            remove_file_if_exists(&blob_path).await?;
+        }
+
+        Ok(true)
+    }
+
     /// Queries backing filesystem usage for `library_dir` using `statvfs(2)`.
     pub async fn image_fs_info(&self) -> StoreResult<FsUsage> {
         let path = self.layout.library_dir().to_path_buf();
@@ -452,5 +480,13 @@ impl ImageStore {
         let saved = index.upsert(record);
         index.save(&self.layout.index_path()).await?;
         Ok(saved)
+    }
+}
+
+async fn remove_file_if_exists(path: &PathBuf) -> StoreResult<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::io(path, err)),
     }
 }

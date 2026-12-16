@@ -24,9 +24,9 @@ use crate::images::metadata::{
 use crate::images::pull::{current_linux_arch, select_linux_manifest};
 use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
 use oci_client::manifest::{
-    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE, ImageIndexEntry,
-    OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest,
-    Platform,
+    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE,
+    IMAGE_LAYER_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_MEDIA_TYPE,
+    OciDescriptor, OciImageIndex, OciImageManifest, Platform,
 };
 use oci_client::secrets::RegistryAuth;
 use oci_spec::image::{
@@ -46,6 +46,9 @@ use tar_framing::header::{
 use tar_framing::{BLOCK_SIZE, Block, PaxKeyword};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
+
+const OCI_ZSTD_LAYER_MEDIA_TYPE: &str =
+    "application/vnd.oci.image.layer.v1.tar+zstd";
 
 struct TarEntrySpec<'a> {
     path: &'a str,
@@ -1162,5 +1165,330 @@ async fn extract_layer_preserves_setuid_and_prunes_replaced_directories() {
     assert_eq!(
         *recorder.whiteouts.lock().expect("lock"),
         vec![PathBuf::from("wh_dir")]
+    );
+}
+#[tokio::test]
+async fn image_store_dedup_persistence_reload_fs_info_and_refcounted_gc() {
+    let temp = TempDir::new().expect("tempdir");
+    let lib_dir = temp.path().join("var-lib-aurae");
+    let run_dir = temp.path().join("var-run-aurae");
+
+    let shared_tar =
+        build_tar_archive(&[TarEntrySpec::file("base.txt", b"shared")]);
+    let shared_diff = sha256_digest(&shared_tar);
+    let shared_gz = gzip_bytes(&shared_tar).await;
+    let shared_comp = sha256_digest(&shared_gz);
+
+    let layer_a_tar =
+        build_tar_archive(&[TarEntrySpec::file("a.txt", b"image-a")]);
+    let layer_a_diff = sha256_digest(&layer_a_tar);
+    let layer_a_zst = zstd_bytes(&layer_a_tar).await;
+    let layer_a_comp = sha256_digest(&layer_a_zst);
+
+    let layer_b_tar =
+        build_tar_archive(&[TarEntrySpec::file("b.txt", b"image-b")]);
+    let layer_b_diff = sha256_digest(&layer_b_tar);
+    let layer_b_comp = layer_b_diff.clone();
+
+    let (manifest_a, config_a) = build_manifest_and_config(
+        Some("1000:1000"),
+        &[
+            (
+                IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                shared_comp.clone(),
+                shared_gz.len(),
+                shared_diff.clone(),
+            ),
+            (
+                OCI_ZSTD_LAYER_MEDIA_TYPE.to_string(),
+                layer_a_comp.clone(),
+                layer_a_zst.len(),
+                layer_a_diff.clone(),
+            ),
+        ],
+    );
+
+    let (manifest_b, config_b) = build_manifest_and_config(
+        Some("appuser"),
+        &[
+            (
+                IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                shared_comp.clone(),
+                shared_gz.len(),
+                shared_diff.clone(),
+            ),
+            (
+                IMAGE_LAYER_MEDIA_TYPE.to_string(),
+                layer_b_comp.clone(),
+                layer_b_tar.len(),
+                layer_b_diff.clone(),
+            ),
+        ],
+    );
+
+    let store =
+        ImageStore::open(lib_dir.clone(), run_dir.clone()).expect("open store");
+    let rec_a = store
+        .import_local_image(
+            "example.io/demo/app:v1",
+            &manifest_a,
+            &config_a,
+            vec![
+                LocalLayerSource {
+                    compressed_digest: shared_comp.clone(),
+                    media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(shared_gz.clone()),
+                },
+                LocalLayerSource {
+                    compressed_digest: layer_a_comp.clone(),
+                    media_type: OCI_ZSTD_LAYER_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(layer_a_zst.clone()),
+                },
+            ],
+        )
+        .await
+        .expect("import image A");
+
+    assert_eq!(rec_a.uid, Some(1000));
+    assert!(rec_a.username.is_empty());
+    assert_eq!(rec_a.repo_tags, vec!["example.io/demo/app:v1"]);
+    assert!(rec_a.size > 0);
+
+    // Import image B sharing `shared_diff`: pass corrupt bytes for the shared layer
+    // to prove layer deduplication skips re-reading/re-extracting already unpacked layers.
+    let rec_b = store
+        .import_local_image(
+            "example.io/demo/app:v2",
+            &manifest_b,
+            &config_b,
+            vec![
+                LocalLayerSource {
+                    compressed_digest: shared_comp.clone(),
+                    media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(b"not-even-gzip".to_vec()),
+                },
+                LocalLayerSource {
+                    compressed_digest: layer_b_comp.clone(),
+                    media_type: IMAGE_LAYER_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(layer_b_tar.clone()),
+                },
+            ],
+        )
+        .await
+        .expect("import image B with deduplicated shared layer");
+
+    assert_eq!(rec_b.uid, None);
+    assert_eq!(rec_b.username, "appuser");
+
+    // Re-import image B under a second tag to verify multi-tag merge and untagging.
+    let rec_b_retagged = store
+        .import_local_image(
+            "example.io/demo/app:latest",
+            &manifest_b,
+            &config_b,
+            vec![
+                LocalLayerSource {
+                    compressed_digest: shared_comp.clone(),
+                    media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(Vec::new()),
+                },
+                LocalLayerSource {
+                    compressed_digest: layer_b_comp.clone(),
+                    media_type: IMAGE_LAYER_MEDIA_TYPE.to_string(),
+                    reader: Cursor::new(Vec::new()),
+                },
+            ],
+        )
+        .await
+        .expect("retag image B");
+    assert_eq!(rec_b_retagged.id, rec_b.id);
+    assert_eq!(rec_b_retagged.repo_tags.len(), 2);
+
+    // Reload store from disk and verify index persistence, status, layers, and fs_info.
+    drop(store);
+    let reloaded = ImageStore::open(lib_dir.clone(), run_dir.clone())
+        .expect("reload store");
+
+    let all = reloaded.list_images(None).await.expect("list all");
+    assert_eq!(all.len(), 2);
+    let filtered = reloaded
+        .list_images(Some("example.io/demo/app:v1"))
+        .await
+        .expect("list filtered");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, rec_a.id);
+
+    let (status_rec, status_cfg) = reloaded
+        .image_status(&rec_a.id)
+        .await
+        .expect("status")
+        .expect("present");
+    assert_eq!(status_rec.id, rec_a.id);
+    assert_eq!(status_cfg.rootfs().diff_ids().len(), 2);
+
+    let (_cfg, layer_dirs) = reloaded
+        .resolve_image_layers("example.io/demo/app:v1")
+        .await
+        .expect("resolve layers");
+    assert_eq!(
+        layer_dirs,
+        vec![
+            reloaded.layout().layer_fs_dir(&shared_diff).expect("shared"),
+            reloaded.layout().layer_fs_dir(&layer_a_diff).expect("layer a"),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(layer_dirs[0].join("base.txt")).expect("base"),
+        b"shared"
+    );
+    assert_eq!(
+        std::fs::read(layer_dirs[1].join("a.txt")).expect("a"),
+        b"image-a"
+    );
+    assert_eq!(reloaded.layout().runtime_dir(), run_dir.as_path());
+    let fs_info = reloaded.image_fs_info().await.expect("fs info");
+    assert!(fs_info.timestamp_nanos > 0);
+    assert_eq!(fs_info.mountpoint, lib_dir);
+
+    // Remove image A: layer A and A's blobs are GC'd, shared layer stays for image B.
+    assert!(
+        reloaded
+            .remove_image("example.io/demo/app:v1")
+            .await
+            .expect("remove A")
+    );
+    assert!(
+        !reloaded.layout().layer_dir(&layer_a_diff).expect("a dir").exists()
+    );
+    assert!(
+        !reloaded
+            .layout()
+            .blob_path(&rec_a.config_digest)
+            .expect("a cfg")
+            .exists()
+    );
+    assert!(
+        reloaded.layout().layer_dir(&shared_diff).expect("shared dir").exists()
+    );
+
+    // Removing one tag of image B keeps image B and its layers intact.
+    assert!(
+        reloaded
+            .remove_image("example.io/demo/app:latest")
+            .await
+            .expect("untag B")
+    );
+    assert!(
+        reloaded
+            .image_status("example.io/demo/app:v2")
+            .await
+            .expect("status B")
+            .is_some()
+    );
+    assert!(
+        reloaded.layout().layer_dir(&layer_b_diff).expect("b dir").exists()
+    );
+
+    // Removing last tag of image B deletes image B, layer B, and shared layer.
+    assert!(
+        reloaded
+            .remove_image("example.io/demo/app:v2")
+            .await
+            .expect("remove B")
+    );
+    assert!(
+        !reloaded.layout().layer_dir(&layer_b_diff).expect("b dir").exists()
+    );
+    assert!(
+        !reloaded
+            .layout()
+            .layer_dir(&shared_diff)
+            .expect("shared dir")
+            .exists()
+    );
+    assert!(
+        !reloaded
+            .remove_image("example.io/demo/nonexistent:v0")
+            .await
+            .expect("remove missing")
+    );
+}
+
+#[tokio::test]
+async fn remove_image_deletes_layers_containing_readonly_directories() {
+    let temp = TempDir::new().expect("tempdir");
+    let lib_dir = temp.path().join("lib");
+    let run_dir = temp.path().join("run");
+
+    let tar_bytes = build_tar_archive(&[
+        TarEntrySpec::dir("readonly/", 0o555),
+        TarEntrySpec::dir("readonly/nested/", 0o555),
+        TarEntrySpec::file("readonly/nested/secret.txt", b"locked"),
+    ]);
+    let diff_id = sha256_digest(&tar_bytes);
+    let gz_bytes = gzip_bytes(&tar_bytes).await;
+    let comp_digest = sha256_digest(&gz_bytes);
+
+    let (manifest_bytes, config_bytes) = build_manifest_and_config(
+        None,
+        &[(
+            IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+            comp_digest.clone(),
+            gz_bytes.len(),
+            diff_id.clone(),
+        )],
+    );
+
+    let store = ImageStore::open(lib_dir, run_dir).expect("open store");
+    let _ = store
+        .import_local_image(
+            "example.io/demo/ro-dirs:v1",
+            &manifest_bytes,
+            &config_bytes,
+            vec![LocalLayerSource {
+                compressed_digest: comp_digest.clone(),
+                media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                reader: Cursor::new(gz_bytes.clone()),
+            }],
+        )
+        .await
+        .expect("import image with 0o555 dirs");
+
+    let layer_dir = store.layout().layer_dir(&diff_id).expect("layer dir");
+    let ro_meta = std::fs::symlink_metadata(layer_dir.join("fs/readonly"))
+        .expect("stat readonly");
+    assert_eq!(ro_meta.permissions().mode() & 0o7777, 0o555);
+
+    // Unprivileged removal must succeed even with non-empty 0o555 directories.
+    assert!(
+        store
+            .remove_image("example.io/demo/ro-dirs:v1")
+            .await
+            .expect("remove image with 0o555 dirs")
+    );
+    assert!(!layer_dir.exists());
+
+    // Failed staging cleanup with a non-empty 0o555 dir must also leave staging clean.
+    let wrong_diff = format!("sha256:{}", "f".repeat(64));
+    let staging_err = ensure_layer_unpacked(
+        store.layout(),
+        &wrong_diff,
+        &comp_digest,
+        IMAGE_LAYER_GZIP_MEDIA_TYPE,
+        || async move { Ok(Cursor::new(gz_bytes)) },
+    )
+    .await
+    .expect_err("wrong diff_id must fail");
+    assert!(matches!(
+        staging_err,
+        StoreError::DigestMismatch { kind: "uncompressed diff_id", .. }
+    ));
+    let leftover: Vec<_> =
+        std::fs::read_dir(store.layout().layers_staging_dir())
+            .expect("read staging")
+            .collect();
+    assert!(
+        leftover.is_empty(),
+        "staging dir must be empty after failed extraction with 0o555 dirs"
     );
 }
