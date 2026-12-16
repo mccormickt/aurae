@@ -13,18 +13,30 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
-use super::error::{StoreError, StoreResult};
-use super::metadata::sha256_digest;
+use super::*;
 use crate::images::layer::{
     KernelOverlayWhiteoutHandler, LayerCompression, WhiteoutHandler,
     extract_layer_stream, extract_layer_stream_with_whiteout_handler,
 };
+use crate::images::metadata::{
+    IMAGE_INDEX_SCHEMA_VERSION, parse_oci_user, parse_sha256_hex,
+};
+use crate::images::pull::{current_linux_arch, select_linux_manifest};
 use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
+use oci_client::manifest::{
+    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE, ImageIndexEntry,
+    OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest,
+    Platform,
+};
+use oci_client::secrets::RegistryAuth;
+use oci_spec::image::{
+    Arch, ConfigBuilder, ImageConfigurationBuilder, Os, RootFsBuilder,
+};
 use pathrs::Root;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use tar_framing::header::{
     CHECKSUM_RANGE, GID_RANGE, IDENTITY_RANGE, LINK_NAME_RANGE, MODE_RANGE,
@@ -34,6 +46,7 @@ use tar_framing::header::{
 use tar_framing::{BLOCK_SIZE, Block, PaxKeyword};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
+
 struct TarEntrySpec<'a> {
     path: &'a str,
     typeflag: u8,
@@ -247,6 +260,61 @@ impl WhiteoutHandler for RecordingWhiteoutHandler {
         self.opaque_dirs.lock().expect("lock").push(dir_rel.to_path_buf());
         KernelOverlayWhiteoutHandler.mark_opaque_dir(root, dir_rel)
     }
+}
+
+fn build_manifest_and_config(
+    user: Option<&str>,
+    layers: &[(String, String, usize, String)],
+) -> (Vec<u8>, Vec<u8>) {
+    let diff_ids: Vec<String> =
+        layers.iter().map(|(_, _, _, diff_id)| diff_id.clone()).collect();
+    let rootfs = RootFsBuilder::default()
+        .typ("layers")
+        .diff_ids(diff_ids)
+        .build()
+        .expect("rootfs");
+    let mut cfg_builder = ConfigBuilder::default();
+    if let Some(u) = user {
+        cfg_builder = cfg_builder.user(u);
+    }
+    let img_cfg = ImageConfigurationBuilder::default()
+        .architecture(Arch::Amd64)
+        .os(Os::Linux)
+        .rootfs(rootfs)
+        .config(cfg_builder.build().expect("config"))
+        .build()
+        .expect("image config");
+    let config_bytes = serde_json::to_vec(&img_cfg).expect("config json");
+    let config_digest = sha256_digest(&config_bytes);
+
+    let manifest = OciImageManifest {
+        schema_version: 2,
+        media_type: Some(OCI_IMAGE_MEDIA_TYPE.to_string()),
+        config: OciDescriptor {
+            media_type: IMAGE_CONFIG_MEDIA_TYPE.to_string(),
+            digest: config_digest,
+            size: config_bytes.len() as i64,
+            urls: None,
+            annotations: None,
+            artifact_type: None,
+        },
+        layers: layers
+            .iter()
+            .map(|(media_type, compressed_digest, size, _)| OciDescriptor {
+                media_type: media_type.clone(),
+                digest: compressed_digest.clone(),
+                size: *size as i64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+            })
+            .collect(),
+        subject: None,
+        artifact_type: None,
+        annotations: None,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+    (manifest_bytes, config_bytes)
 }
 
 #[tokio::test]
@@ -601,6 +669,427 @@ async fn extract_layer_handles_whiteouts_and_opaque_dirs() {
     }
 }
 
+#[test]
+fn multiarch_platform_resolution_work_as_expected() {
+    let mut attestation_ann = BTreeMap::new();
+    let _ = attestation_ann.insert(
+        "vnd.docker.reference.type".to_string(),
+        "attestation-manifest".to_string(),
+    );
+    let index = OciImageIndex {
+        schema_version: 2,
+        media_type: None,
+        manifests: vec![
+            ImageIndexEntry {
+                media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{}", "1".repeat(64)),
+                size: 100,
+                platform: Some(Platform {
+                    architecture: Arch::Amd64,
+                    os: Os::Linux,
+                    os_version: None,
+                    os_features: None,
+                    variant: None,
+                    features: None,
+                }),
+                annotations: Some(attestation_ann),
+                artifact_type: None,
+            },
+            ImageIndexEntry {
+                media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{}", "2".repeat(64)),
+                size: 200,
+                platform: Some(Platform {
+                    architecture: Arch::Amd64,
+                    os: Os::Linux,
+                    os_version: None,
+                    os_features: None,
+                    variant: None,
+                    features: None,
+                }),
+                annotations: None,
+                artifact_type: None,
+            },
+            ImageIndexEntry {
+                media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{}", "3".repeat(64)),
+                size: 200,
+                platform: Some(Platform {
+                    architecture: Arch::ARM64,
+                    os: Os::Linux,
+                    os_version: None,
+                    os_features: None,
+                    variant: Some("v8".to_string()),
+                    features: None,
+                }),
+                annotations: None,
+                artifact_type: None,
+            },
+        ],
+        artifact_type: None,
+        annotations: None,
+    };
+
+    let amd64 = select_linux_manifest(&index, &Arch::Amd64).expect("amd64");
+    assert_eq!(amd64.digest, format!("sha256:{}", "2".repeat(64)));
+
+    let arm64 = select_linux_manifest(&index, &Arch::ARM64).expect("arm64");
+    assert_eq!(arm64.digest, format!("sha256:{}", "3".repeat(64)));
+
+    let missing = select_linux_manifest(&index, &Arch::s390x);
+    assert!(matches!(missing, Err(StoreError::UnsupportedPlatform { .. })));
+    let _ = current_linux_arch();
+
+    // User parsing and digest validation checks.
+    assert_eq!(parse_oci_user(Some("1000:2000")), (Some(1000), String::new()));
+    assert_eq!(
+        parse_oci_user(Some("nobody:nogroup")),
+        (None, "nobody".to_string())
+    );
+    assert_eq!(parse_oci_user(None), (None, String::new()));
+    assert!(parse_sha256_hex("md5:1234").is_err());
+    assert!(
+        LayerCompression::from_media_type("application/octet-stream").is_err()
+    );
+    assert_eq!(IMAGE_INDEX_SCHEMA_VERSION, 1);
+}
+
+#[tokio::test]
+async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_registry()
+ {
+    use oci_client::client::ClientProtocol;
+    use oci_client::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE;
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new().expect("tempdir");
+    let mut client_cfg = default_oci_client_config();
+    client_cfg.protocol = ClientProtocol::Http;
+
+    let store = ImageStore::open_with_client_config(
+        temp.path().join("lib"),
+        temp.path().join("run"),
+        client_cfg,
+    )
+    .expect("open store");
+
+    let bad_ref =
+        store.pull_image("INVALID:::REF", &RegistryAuth::Anonymous).await;
+    assert!(matches!(bad_ref, Err(StoreError::InvalidReference { .. })));
+
+    // Spin up a minimal local HTTP OCI registry if loopback binding is permitted.
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
+    else {
+        return;
+    };
+    let addr = listener.local_addr().expect("local addr");
+
+    let tar_bytes = build_tar_archive(&[TarEntrySpec::file(
+        "hello.txt",
+        b"pulled-from-registry",
+    )]);
+    let diff_id = sha256_digest(&tar_bytes);
+    let gz_bytes = gzip_bytes(&tar_bytes).await;
+    let gz_digest = sha256_digest(&gz_bytes);
+
+    let (manifest_bytes, config_bytes) = build_manifest_and_config(
+        Some("1001"),
+        &[(
+            IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+            gz_digest.clone(),
+            gz_bytes.len(),
+            diff_id.clone(),
+        )],
+    );
+    let manifest_digest = sha256_digest(&manifest_bytes);
+    let config_digest = sha256_digest(&config_bytes);
+
+    let index = OciImageIndex {
+        schema_version: 2,
+        media_type: Some(OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
+        manifests: vec![ImageIndexEntry {
+            media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+            digest: manifest_digest.clone(),
+            size: manifest_bytes.len() as i64,
+            platform: Some(Platform {
+                architecture: current_linux_arch(),
+                os: Os::Linux,
+                os_version: None,
+                os_features: None,
+                variant: None,
+                features: None,
+            }),
+            annotations: None,
+            artifact_type: None,
+        }],
+        artifact_type: None,
+        annotations: None,
+    };
+    let index_bytes = serde_json::to_vec(&index).expect("index json");
+    let index_digest = sha256_digest(&index_bytes);
+
+    let routes: BTreeMap<String, (&'static str, String, Vec<u8>)> =
+        BTreeMap::from([
+            (
+                "/v2/test/app/manifests/v1".to_string(),
+                (OCI_IMAGE_INDEX_MEDIA_TYPE, index_digest.clone(), index_bytes),
+            ),
+            (
+                format!("/v2/test/app/manifests/{manifest_digest}"),
+                (OCI_IMAGE_MEDIA_TYPE, manifest_digest.clone(), manifest_bytes),
+            ),
+            (
+                format!("/v2/test/app/blobs/{config_digest}"),
+                (IMAGE_CONFIG_MEDIA_TYPE, config_digest.clone(), config_bytes),
+            ),
+            (
+                format!("/v2/test/app/blobs/{gz_digest}"),
+                (IMAGE_LAYER_GZIP_MEDIA_TYPE, gz_digest.clone(), gz_bytes),
+            ),
+        ]);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 4096];
+            let Ok(n) = socket.read(&mut req_buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if let Some((ct, digest, body)) = routes.get(path) {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nDocker-Content-Digest: {digest}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let image_ref = format!("{addr}/test/app:v1");
+    let record = store
+        .pull_image(&image_ref, &RegistryAuth::Anonymous)
+        .await
+        .expect("pull_image from local mock registry");
+    server.abort();
+
+    assert_eq!(record.id, config_digest);
+    assert_eq!(record.manifest_digest, manifest_digest);
+    assert_eq!(
+        record.manifest_list_digest.as_deref(),
+        Some(index_digest.as_str())
+    );
+    assert_eq!(record.uid, Some(1001));
+    assert_eq!(record.diff_ids, vec![diff_id.clone()]);
+
+    drop(store);
+    let store =
+        ImageStore::open(temp.path().join("lib"), temp.path().join("run"))
+            .expect("reopen offline");
+    let (_cfg, layer_dirs) = store
+        .resolve_image_layers(&image_ref)
+        .await
+        .expect("resolve pulled layers");
+    assert_eq!(
+        std::fs::read(layer_dirs[0].join("hello.txt")).expect("hello"),
+        b"pulled-from-registry"
+    );
+}
+
+#[tokio::test]
+async fn pull_image_isolates_credentials_between_anonymous_and_authenticated_pulls_on_same_host()
+ {
+    use oci_client::client::ClientProtocol;
+    use oci_client::errors::OciDistributionError;
+    use tokio::io::AsyncReadExt;
+
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
+    else {
+        return;
+    };
+    let addr = listener.local_addr().expect("local addr");
+
+    let tar_bytes =
+        build_tar_archive(&[TarEntrySpec::file("secret.txt", b"private")]);
+    let diff_id = sha256_digest(&tar_bytes);
+    let gz_bytes = gzip_bytes(&tar_bytes).await;
+    let gz_digest = sha256_digest(&gz_bytes);
+
+    let (manifest_bytes, config_bytes) = build_manifest_and_config(
+        Some("1000"),
+        &[(
+            IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+            gz_digest.clone(),
+            gz_bytes.len(),
+            diff_id.clone(),
+        )],
+    );
+    let manifest_digest = sha256_digest(&manifest_bytes);
+    let config_digest = sha256_digest(&config_bytes);
+
+    let routes: BTreeMap<String, (&'static str, String, Vec<u8>)> =
+        BTreeMap::from([
+            (
+                "/v2/demo/private/manifests/v1".to_string(),
+                (
+                    OCI_IMAGE_MEDIA_TYPE,
+                    manifest_digest.clone(),
+                    manifest_bytes.clone(),
+                ),
+            ),
+            (
+                "/v2/demo/private2/manifests/v1".to_string(),
+                (OCI_IMAGE_MEDIA_TYPE, manifest_digest.clone(), manifest_bytes),
+            ),
+            (
+                format!("/v2/demo/private/blobs/{config_digest}"),
+                (
+                    IMAGE_CONFIG_MEDIA_TYPE,
+                    config_digest.clone(),
+                    config_bytes.clone(),
+                ),
+            ),
+            (
+                format!("/v2/demo/private/blobs/{gz_digest}"),
+                (IMAGE_LAYER_GZIP_MEDIA_TYPE, gz_digest.clone(), gz_bytes),
+            ),
+        ]);
+
+    let observed_auth_for_private2: Arc<Mutex<Vec<Option<String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let observed_clone = Arc::clone(&observed_auth_for_private2);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = socket.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let path = req_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            let auth_header = req_text
+                .lines()
+                .find(|line| {
+                    line.to_ascii_lowercase().starts_with("authorization:")
+                })
+                .map(|line| line.trim().to_string());
+
+            if path.contains("/demo/private2/") {
+                observed_clone.lock().expect("lock").push(auth_header.clone());
+            }
+
+            // Only `alice:secret` (`YWxpY2U6c2VjcmV0`) is authorized.
+            let authorized = auth_header.as_deref().is_some_and(|h| {
+                h.eq_ignore_ascii_case("authorization: basic ywxpy2u6c2vjcmv0")
+            });
+            if !authorized {
+                let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"aurae-test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if path == "/v2/" {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            } else if let Some((ct, digest, body)) = routes.get(path) {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nDocker-Content-Digest: {digest}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let temp = TempDir::new().expect("tempdir");
+    let mut client_cfg = default_oci_client_config();
+    client_cfg.protocol = ClientProtocol::Http;
+    let store = ImageStore::open_with_client_config(
+        temp.path().join("lib"),
+        temp.path().join("run"),
+        client_cfg,
+    )
+    .expect("open store");
+
+    let private_ref = format!("{addr}/demo/private:v1");
+    let private2_ref = format!("{addr}/demo/private2:v1");
+
+    // 1. Anonymous pull fails with Unauthorized.
+    let anon_err = store
+        .pull_image(&private_ref, &RegistryAuth::Anonymous)
+        .await
+        .expect_err("anonymous pull must fail");
+    assert!(matches!(
+        anon_err,
+        StoreError::Registry(OciDistributionError::UnauthorizedError { .. })
+    ));
+
+    // 2. Authenticated pull on the SAME ImageStore and SAME host succeeds
+    //    (proving the earlier anonymous pull did not stick).
+    let valid_auth = RegistryAuth::Basic("alice".into(), "secret".into());
+    let rec = store
+        .pull_image(&private_ref, &valid_auth)
+        .await
+        .expect("authenticated pull on same host must succeed");
+    assert_eq!(rec.id, config_digest);
+
+    // 3. Subsequent anonymous pull on the SAME host must NOT inherit credentials.
+    let anon_after_auth = store
+        .pull_image(&private2_ref, &RegistryAuth::Anonymous)
+        .await
+        .expect_err("anonymous pull after auth must still fail");
+    assert!(matches!(
+        anon_after_auth,
+        StoreError::Registry(OciDistributionError::UnauthorizedError { .. })
+    ));
+
+    // 4. Subsequent pull with wrong credentials on the SAME host must NOT reuse valid credentials.
+    let wrong_auth = RegistryAuth::Basic("alice".into(), "wrong".into());
+    let wrong_err = store
+        .pull_image(&private2_ref, &wrong_auth)
+        .await
+        .expect_err("wrong credentials must fail");
+    assert!(matches!(
+        wrong_err,
+        StoreError::Registry(OciDistributionError::UnauthorizedError { .. })
+    ));
+
+    server.abort();
+
+    // Confirm the anonymous request for private2 carried no Authorization header.
+    let seen = observed_auth_for_private2.lock().expect("lock");
+    assert!(
+        seen.iter().any(Option::is_none),
+        "anonymous pull must not send leaked Authorization header: {seen:?}"
+    );
+}
 #[tokio::test]
 async fn extract_layer_preserves_setuid_and_prunes_replaced_directories() {
     let temp = TempDir::new().expect("tempdir");
