@@ -1,0 +1,128 @@
+syntax = "proto3";
+
+package aurae.containers.v0;
+
+option go_package = "github.com/aurae-runtime/ae/client/pkg/api/v0/containers;containersv0";
+
+service ContainerService {
+  rpc Allocate(ContainerServiceAllocateRequest) returns (ContainerServiceAllocateResponse) {}
+  rpc Start(ContainerServiceStartRequest) returns (ContainerServiceStartResponse) {}
+  rpc Stop(ContainerServiceStopRequest) returns (ContainerServiceStopResponse) {}
+  rpc Free(ContainerServiceFreeRequest) returns (ContainerServiceFreeResponse) {}
+  rpc Get(ContainerServiceGetRequest) returns (ContainerServiceGetResponse) {}
+  rpc List(ContainerServiceListRequest) returns (ContainerServiceListResponse) {}
+  rpc UpdateResources(ContainerServiceUpdateResourcesRequest) returns (ContainerServiceUpdateResourcesResponse) {}
+  rpc Stats(ContainerServiceStatsRequest) returns (ContainerServiceStatsResponse) {}
+  rpc ExecSync(ContainerServiceExecSyncRequest) returns (ContainerServiceExecSyncResponse) {}
+  rpc ReadLogs(ContainerServiceReadLogsRequest) returns (stream ContainerServiceReadLogsResponse) {}
+}
+
+message Strings {
+  repeated string values = 1;
+}
+
+message Resources {
+  int64 cpu_period = 1;
+  int64 cpu_quota = 2;
+  int64 cpu_shares = 3;
+  int64 memory_limit_in_bytes = 4;
+  int64 oom_score_adj = 5;
+  string cpuset_cpus = 6;
+  string cpuset_mems = 7;
+  int64 memory_swap_limit_in_bytes = 8;
+}
+
+message ContainerSpec {
+  // OCI config digest. Tags are resolved before allocation.
+  string image_id = 1;
+  Strings command = 2;
+  Strings args = 3;
+  map<string, string> env = 4;
+  string working_dir = 5;
+  optional uint32 uid = 6;
+  optional uint32 gid = 7;
+  string username = 8;
+  repeated uint32 supplemental_groups = 9;
+  bool readonly_rootfs = 10;
+  bool no_new_privs = 11;
+  bool tty = 12;
+  Resources resources = 13;
+  repeated string add_capabilities = 14;
+  repeated string drop_capabilities = 15;
+  int32 stop_signal = 16;
+  bool share_pid = 17;
+}
+
+enum ContainerState {
+  CONTAINER_STATE_UNSPECIFIED = 0;
+  CONTAINER_STATE_CREATED = 1;
+  CONTAINER_STATE_RUNNING = 2;
+  CONTAINER_STATE_EXITED = 3;
+}
+
+message ContainerRecord {
+  string id = 1;
+  string image_id = 2;
+  ContainerState state = 3;
+  // Timestamps are Unix nanoseconds, or zero before the event.
+  int64 created_at = 4;
+  int64 started_at = 5;
+  int64 finished_at = 6;
+  int32 exit_code = 7;
+  int32 signal = 8;
+  string reason = 9;
+}
+
+message ContainerServiceAllocateRequest {
+  string id = 1;
+  ContainerSpec spec = 2;
+}
+message ContainerServiceAllocateResponse { ContainerRecord container = 1; }
+message ContainerServiceStartRequest { string id = 1; }
+message ContainerServiceStartResponse { ContainerRecord container = 1; }
+message ContainerServiceStopRequest {
+  string id = 1;
+  int64 grace_seconds = 2;
+}
+message ContainerServiceStopResponse { ContainerRecord container = 1; }
+message ContainerServiceFreeRequest { string id = 1; }
+message ContainerServiceFreeResponse {}
+message ContainerServiceGetRequest { string id = 1; }
+message ContainerServiceGetResponse { ContainerRecord container = 1; }
+message ContainerServiceListRequest {}
+message ContainerServiceListResponse { repeated ContainerRecord containers = 1; }
+message ContainerServiceUpdateResourcesRequest {
+  string id = 1;
+  Resources resources = 2;
+}
+message ContainerServiceUpdateResourcesResponse {}
+message ContainerServiceStatsRequest { string id = 1; }
+message ContainerServiceStatsResponse {
+  int64 timestamp = 1;
+  uint64 cpu_nanos = 2;
+  uint64 memory_bytes = 3;
+  uint64 processes = 4;
+}
+message ContainerServiceExecSyncRequest {
+  string id = 1;
+  repeated string argv = 2;
+  int64 timeout_seconds = 3;
+}
+message ContainerServiceExecSyncResponse {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  int32 exit_code = 3;
+}
+message ContainerServiceReadLogsRequest {
+  string id = 1;
+  // Return records strictly after this cursor. Zero starts at the beginning.
+  uint64 cursor = 2;
+  bool follow = 3;
+}
+message ContainerServiceReadLogsResponse {
+  uint64 cursor = 1;
+  int64 timestamp = 2;
+  bool stderr = 3;
+  bool partial = 4;
+  bytes data = 5;
+}

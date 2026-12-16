@@ -26,6 +26,10 @@ pub mod cells {
     include!("../gen/aurae.cells.v0.rs");
 }
 
+pub mod containers {
+    include!("../gen/aurae.containers.v0.rs");
+}
+
 pub mod discovery {
     include!("../gen/aurae.discovery.v0.rs");
 }
