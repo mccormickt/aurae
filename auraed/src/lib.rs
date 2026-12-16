@@ -102,6 +102,7 @@ mod cri;
 mod discovery;
 mod ebpf;
 mod graceful_shutdown;
+pub mod images;
 mod init;
 mod logging;
 mod observe;
