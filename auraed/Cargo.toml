@@ -28,7 +28,7 @@ path = "src/bin/main.rs"
 anyhow = { workspace = true }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zstd"] }
 client = { workspace = true }
-aurae-ebpf-shared = { path = "../ebpf-shared" }
+aurae-ebpf-shared = { path = "../ebpf-shared", features = ["user"] }
 aya = { version = "0.13.1" }
 backoff = { version = "0.4.0", features = ["tokio"] }
 base64 = "0.22"

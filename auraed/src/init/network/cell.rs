@@ -21,6 +21,7 @@
 //! while the peer is still in the host network namespace and admin-down. Thus a cell
 //! cannot send an unfiltered packet.
 
+use super::bpf::SchedClassifierLink;
 use super::netlink::{
     configure_routed_endpoint, get_link_index, netlink_errno, set_link_alias,
 };
@@ -32,7 +33,8 @@ use netlink_packet_route::link::{NetkitMode, NetkitPolicy};
 use nix::libc;
 use rtnetlink::{LinkNetkit, LinkUnspec};
 use std::os::fd::{AsRawFd, BorrowedFd};
-use tracing::{info, trace};
+use std::sync::{Arc, Mutex};
+use tracing::{info, trace, warn};
 
 /// Host-side state for the interface of one cell. The destroy, hard-kill,
 /// and rollback paths use it to undo `create_cell_interface`.
@@ -43,7 +45,18 @@ pub(super) struct CellInterfaceState {
     /// The delegated prefix of the cell. It is half of the `cell_src`
     /// binding.
     delegated: Ipv6Net,
-    source_bound: bool,
+    /// Cleanup flags are shared by snapshots of this state so each successful
+    /// step remains complete across asynchronous teardown and retries.
+    enforcement: Arc<Mutex<CellEnforcementState>>,
+}
+
+#[derive(Default)]
+struct CellEnforcementState {
+    /// Owns the tcx attachment until source cleanup begins.
+    bpf_link: Option<SchedClassifierLink>,
+    /// Keep the map key until disarm succeeds, even if the link is gone.
+    bpf_ifindex: Option<u32>,
+    nft_bound: bool,
 }
 
 impl Network {
@@ -114,24 +127,50 @@ impl Network {
                 source: e,
             })?;
 
-        // Track the pair before a later operation can fail.
+        let enforcement = Arc::new(Mutex::new(CellEnforcementState::default()));
         let state = CellInterfaceState {
             primary: primary.to_string(),
             delegated: allocation.delegated,
-            source_bound: false,
+            enforcement: Arc::clone(&enforcement),
         };
         let _ = self.cell_interfaces().insert(cell_name.clone(), state);
         set_link_alias(&self.inner.handle, primary, CELL_INTERFACE_ALIAS)
             .await?;
+
+        // The nft binding below is the mandatory source policy. Arm the BPF
+        // guard when it is available, but keep the nft path if the attach
+        // is unsupported on this host.
+        let mut guard_mode = "nft";
+        if let Some(cell_guard) = self.inner.cell_guard.get() {
+            let ifindex =
+                get_link_index(&self.inner.handle, primary.to_string()).await?;
+            match cell_guard.arm_for_cell(
+                primary,
+                ifindex,
+                allocation.delegated,
+            ) {
+                Ok(link) => {
+                    let mut state =
+                        enforcement.lock().unwrap_or_else(|p| p.into_inner());
+                    state.bpf_link = Some(link);
+                    state.bpf_ifindex = Some(ifindex);
+                    guard_mode = "bpf";
+                }
+                Err(error) => {
+                    warn!(
+                        "Cell interface `{primary}`: cell-net BPF attach \
+                             failed: {error}. Using nft/host-stack mode."
+                    );
+                }
+            }
+        }
 
         // Bind the cell source in nftables while the peer is still in the
         // host network namespace and admin-down. Thus the cell cannot send an
         // unfiltered packet. A failure here is fatal for the cell, because
         // an unbound interface can forge the address of a sibling.
         self.bind_source(primary, allocation.delegated).await?;
-        if let Some(state) = self.cell_interfaces().get_mut(cell_name) {
-            state.source_bound = true;
-        }
+        enforcement.lock().unwrap_or_else(|p| p.into_inner()).nft_bound = true;
 
         // Move the peer into the network namespace of the cell. Each cell has a unique
         // peer name. Thus the peer name cannot conflict with an interface
@@ -157,10 +196,76 @@ impl Network {
 
         info!(
             "Created cell interface for {cell_name}: primary={primary} \
-             peer={peer}, host={}, guest={} (guard on)",
+             peer={peer}, host={}, guest={} (guard={guard_mode})",
             allocation.host_ip, allocation.guest_ip,
         );
         Ok(())
+    }
+
+    /// Remove both source-enforcement layers. Each successful step updates
+    /// shared state, all pending steps are attempted, and the first failure
+    /// is returned so a later teardown can retry only what remains.
+    async fn cleanup_cell_enforcement(
+        &self,
+        state: &CellInterfaceState,
+    ) -> Result<(), NetworkError> {
+        let nft_bound = state
+            .enforcement
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .nft_bound;
+        let mut first_error = None;
+
+        if nft_bound {
+            match self.unbind_source(&state.primary, state.delegated).await {
+                Ok(()) => {
+                    state
+                        .enforcement
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .nft_bound = false;
+                }
+                Err(error) => first_error = Some(error),
+            }
+        }
+
+        let mut enforcement =
+            state.enforcement.lock().unwrap_or_else(|poisoned| {
+                warn!(
+                    "Cell interface `{}` enforcement mutex poisoned; \
+                     recovering for cleanup",
+                    state.primary
+                );
+                poisoned.into_inner()
+            });
+
+        if let Some(ifindex) = enforcement.bpf_ifindex {
+            let link = enforcement.bpf_link.take();
+            let result = match self.inner.cell_guard.get() {
+                Some(cell_guard) => cell_guard
+                    .disarm_source(ifindex, link)
+                    .map_err(|source| NetworkError::BpfGuardFailed {
+                        iface: state.primary.clone(),
+                        source: Box::new(source),
+                    }),
+                None => Err(NetworkError::GuardNotLoaded {
+                    iface: state.primary.clone(),
+                }),
+            };
+            match result {
+                Ok(()) => enforcement.bpf_ifindex = None,
+                Err(error) if first_error.is_none() => {
+                    first_error = Some(error);
+                }
+                Err(error) => warn!(
+                    "Additional cleanup failure for cell interface `{}`: \
+                     {error}",
+                    state.primary
+                ),
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Remove the host link and the source binding for a cell.
@@ -170,9 +275,8 @@ impl Network {
         &self,
         cell_name: &CellName,
     ) -> Result<(), NetworkError> {
-        let Some(state) = self.cell_interfaces().get(cell_name).cloned() else {
-            return Ok(());
-        };
+        let state = self.cell_interfaces().get(cell_name).cloned();
+        let Some(state) = state else { return Ok(()) };
         let primary = &state.primary;
 
         let index = match get_link_index(&self.inner.handle, primary.clone())
@@ -203,11 +307,7 @@ impl Network {
             }
         }
 
-        // Remove the source binding, so that a leftover element cannot
-        // accept a recycled interface name.
-        if state.source_bound {
-            self.unbind_source(primary, state.delegated).await?;
-        }
+        self.cleanup_cell_enforcement(&state).await?;
         let _ = self.cell_interfaces().remove(cell_name);
         info!(
             "Destroyed cell interface for {cell_name}: primary={primary} \
