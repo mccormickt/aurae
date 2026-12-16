@@ -98,6 +98,7 @@ use vms::{VmControlToken, VmService};
 
 mod auraed_path;
 mod cells;
+pub mod containers;
 mod cri;
 mod discovery;
 mod ebpf;
