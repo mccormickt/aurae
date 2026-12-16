@@ -53,7 +53,7 @@ mod netlink;
 mod sriov;
 
 use cell::CellInterfaceState;
-use host::HostSysctlState;
+use host::{HostSysctlState, enable_forwarding_v6};
 use nat::NatManager;
 use netlink::{
     add_address, add_onlink_default, configure_loopback,
@@ -186,6 +186,24 @@ impl Network {
                 ipam: Ipam::new(ipam_config),
             }),
         })
+    }
+
+    /// Build the `Network` of a nested auraed in the netns of its cell.
+    /// `ipam_config` is the block that the host delegated to the cell.
+    /// Refer to
+    /// [`NetworkConfig::nested_ipam_config`](endpoint::NetworkConfig::nested_ipam_config).
+    /// The function enables IPv6 forwarding between the TAP of each VM and
+    /// `eth0`, and installs the source filter that binds each TAP to its
+    /// `/128`. Forwarding between the cell and the host stays under the
+    /// policy of the host.
+    pub(crate) async fn connect_in_cell(
+        ipam_config: IpamConfig,
+    ) -> Result<Network, NetworkError> {
+        let network = Self::connect(ipam_config)?;
+        enable_forwarding_v6()?;
+        let pool = network.inner.ipam.pool();
+        network.nft(move |nat| nat.install_source_filter(pool)).await?;
+        Ok(network)
     }
 
     pub(crate) fn ipam(&self) -> &Ipam {

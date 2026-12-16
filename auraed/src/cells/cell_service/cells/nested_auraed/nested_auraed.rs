@@ -17,11 +17,12 @@ use super::super::ShutdownMode;
 use super::isolation_controls::{Isolation, IsolationControls};
 use crate::AURAED_RUNTIME;
 use crate::init::network::endpoint::NetworkConfig;
+use crate::vms::VmControlToken;
 use client::AuraeSocket;
 use clone3::Flags;
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::{
     errno::Errno,
-    fcntl::OFlag,
     libc::{self, SIGCHLD},
     sys::{
         signal::{Signal, Signal::SIGKILL, Signal::SIGTERM},
@@ -31,8 +32,8 @@ use nix::{
 };
 use oci_spec::runtime::LinuxNamespaceType;
 use std::ffi::CString;
-use std::io;
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -51,6 +52,8 @@ pub struct NestedAuraed {
     /// A cgroup deletion retry must not signal the process again.
     reaped: bool,
     pub client_socket: AuraeSocket,
+    /// Capability required by VmService on the nested daemon.
+    pub(crate) vm_control_token: VmControlToken,
 }
 
 impl NestedAuraed {
@@ -69,6 +72,17 @@ impl NestedAuraed {
         );
 
         let client_socket = AuraeSocket::Path(socket_path.clone().into());
+        // Only this child may inherit the capability. `O_CLOEXEC` keeps the
+        // pipe out of other processes spawned at the same time; the child
+        // clears the flag before `execv`.
+        let vm_control_token = VmControlToken::generate();
+        let (control_reader, control_writer) =
+            pipe2(OFlag::O_CLOEXEC).map_err(io::Error::from)?;
+        let mut control_writer = File::from(control_writer);
+        control_writer
+            .write_all(vm_control_token.expose_secret().as_bytes())?;
+        drop(control_writer);
+        let control_fd = control_reader.as_raw_fd();
 
         let auraed_path = PathBuf::try_from(auraed_runtime.auraed.clone())?;
 
@@ -96,6 +110,8 @@ impl NestedAuraed {
             CString::new("--library-dir").expect("valid cstr"),
             CString::new(auraed_runtime.library_dir.as_os_str().as_bytes())
                 .map_err(io::Error::other)?,
+            CString::new("--vm-control-fd").expect("valid cstr"),
+            CString::new(control_fd.to_string()).map_err(io::Error::other)?,
         ];
         // Send the network configuration of the cell to the child auraed
         // in CLI flags. `CellSystemRuntime` in the child parses them at
@@ -167,7 +183,14 @@ impl NestedAuraed {
                 let fail_errno = if let Err(e) = isolation
                     .isolate_process(&iso_ctl)
                     .and_then(|()| isolation.isolate_network(&iso_ctl))
-                {
+                    .and_then(|()| {
+                        fcntl(
+                            &control_reader,
+                            FcntlArg::F_SETFD(FdFlag::empty()),
+                        )
+                        .map(|_| ())
+                        .map_err(io::Error::from)
+                    }) {
                     e.raw_os_error().unwrap_or(libc::EIO)
                 } else {
                     // SAFETY: `program` and `argv_ptrs` were pre-allocated
@@ -210,8 +233,13 @@ impl NestedAuraed {
                     }
                 }
 
-                let mut child =
-                    Self { pid, pidfd, reaped: false, client_socket };
+                let mut child = Self {
+                    pid,
+                    pidfd,
+                    reaped: false,
+                    client_socket,
+                    vm_control_token,
+                };
                 if read_total == buf.len() {
                     let child_errno = i32::from_ne_bytes(buf);
                     // CLONE_VFORK resumes the parent after the child calls _exit.
@@ -354,6 +382,7 @@ mod tests {
             pidfd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
             reaped: false,
             client_socket: AuraeSocket::Path("/dev/null".into()),
+            vm_control_token: VmControlToken::from_secret("test-token".into()),
         }
     }
 

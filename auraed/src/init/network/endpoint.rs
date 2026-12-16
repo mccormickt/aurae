@@ -19,7 +19,8 @@
 //! An auraed that starts in its own network namespace configures its own NIC from this
 //! struct. A cell has a true network namespace, and pid1 has the namespace of the VM
 //! kernel. Only the source of the values is different. A cell receives them
-//! in CLI flags from the parent auraed.
+//! in CLI flags from the parent auraed. Pid1 receives them in CLI flags, or
+//! from `/proc/cmdline` on a legacy VM boot path.
 //!
 //! For a nested auraed the flow is one-way: the parent sends the values to
 //! the child in argv. The parent configures the host side. It creates the
@@ -35,7 +36,8 @@
 //! is in the network namespace of the cell. The name is then local to that network namespace. A VM
 //! usually has an `eth0` already, and the rename does nothing.
 
-use crate::init::network::ipam::Allocation;
+use crate::init::network::ipam::{Allocation, IpamConfig};
+use ipnet::Ipv6Net;
 use std::net::Ipv6Addr;
 
 /// The names of the CLI flags. Each value is the long name that clap
@@ -97,6 +99,17 @@ impl NetworkConfig {
             (FLAG_INTERFACE_NAME, self.interface_name.clone()),
         ]
     }
+
+    /// Build the allocator that a nested auraed can use to sub-delegate
+    /// /128 addresses to VMs. The cell endpoint occupies the block base and
+    /// the nested gateway occupies base+1, so at least three addresses are
+    /// required.
+    pub fn nested_ipam_config(&self) -> Option<IpamConfig> {
+        let pool = Ipv6Net::new(self.guest_v6, self.delegated_prefix_len_v6)
+            .ok()?
+            .trunc();
+        IpamConfig::new(pool, 128).ok()
+    }
 }
 
 #[cfg(test)]
@@ -136,5 +149,39 @@ mod tests {
         assert_eq!(pairs[2].1, "128");
         assert_eq!(pairs[3].0, "--net-interface-name");
         assert_eq!(pairs[3].1, "nk-deadbeef-p");
+    }
+
+    #[test]
+    fn delegated_block_seeds_nested_vm_ipam() {
+        let config = NetworkConfig {
+            host_v6: "fd00:ae::1".parse().unwrap(),
+            guest_v6: "fd00:ae::1:0".parse().unwrap(),
+            delegated_prefix_len_v6: 112,
+            interface_name: "eth0".to_string(),
+        };
+        let nested = config.nested_ipam_config().expect("delegated pool");
+        assert_eq!(nested.pool_v6.to_string(), "fd00:ae::1:0/112");
+        assert_eq!(nested.device_prefix_v6, 128);
+
+        let allocation = Ipam::new(nested).allocate("vm:one").unwrap();
+        assert_eq!(allocation.host_ip.to_string(), "fd00:ae::1:1");
+        assert_eq!(allocation.guest_ip.to_string(), "fd00:ae::1:2");
+        assert_eq!(allocation.delegated.prefix_len(), 128);
+    }
+
+    #[test]
+    fn nested_vm_ipam_requires_three_addresses() {
+        let config = |delegated_prefix_len_v6| NetworkConfig {
+            host_v6: "fd00:ae::1".parse().unwrap(),
+            guest_v6: "fd00:ae::4".parse().unwrap(),
+            delegated_prefix_len_v6,
+            interface_name: "eth0".to_string(),
+        };
+
+        assert!(config(128).nested_ipam_config().is_none());
+        assert!(config(127).nested_ipam_config().is_none());
+        let nested = config(126).nested_ipam_config().expect("four addresses");
+        let allocation = Ipam::new(nested).allocate("vm:one").unwrap();
+        assert_eq!(allocation.guest_ip.to_string(), "fd00:ae::6");
     }
 }

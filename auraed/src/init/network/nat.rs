@@ -73,6 +73,9 @@ const FAMILY: NfFamily = NfFamily::INet;
 /// delete batch.
 struct NatState {
     pool_v6: Ipv6Net,
+    /// A nested auraed needs only ingress source enforcement for VM TAPs.
+    /// The host installs the forwarding and optional NAT rules as well.
+    source_filter_only: bool,
     /// `None` if the host has no IPv6 default route. The base chain is
     /// still installed with fail-closed isolation, but there is no egress
     /// and no masquerade.
@@ -93,7 +96,11 @@ impl NatState {
             }
             None => None,
         };
-        Ok(Self { pool_v6, wan_iface })
+        Ok(Self { pool_v6, source_filter_only: false, wan_iface })
+    }
+
+    fn source_filter(pool_v6: Ipv6Net) -> Self {
+        Self { pool_v6, source_filter_only: true, wan_iface: None }
     }
 
     fn build_install(&self) -> Batch<'_> {
@@ -106,6 +113,10 @@ impl NatState {
         // Drop other network protocols before the IPv6 source check.
         batch.add(NfListObject::Rule(self.rule_drop_non_ipv6()));
         batch.add(NfListObject::Rule(self.rule_antispoof()));
+
+        if self.source_filter_only {
+            return batch;
+        }
 
         batch.add(NfListObject::Chain(self.input_chain()));
         batch.add(NfListObject::Chain(self.forward_chain()));
@@ -676,6 +687,20 @@ impl NatManager {
         wan_iface: Option<&str>,
     ) -> io::Result<()> {
         let new_state = NatState::new(pool_v6, wan_iface)?;
+        self.install_state(new_state)
+    }
+
+    /// Install only the fail-closed source filter in the current network
+    /// namespace. A nested auraed uses it for VM TAPs; forwarding remains
+    /// under that namespace's existing policy.
+    pub(crate) fn install_source_filter(
+        &self,
+        pool_v6: Ipv6Net,
+    ) -> io::Result<()> {
+        self.install_state(NatState::source_filter(pool_v6))
+    }
+
+    fn install_state(&self, new_state: NatState) -> io::Result<()> {
         let mut guard = self.state.lock().expect("nat mutex poisoned");
 
         ensure_table_owned_or_absent()?;
@@ -875,6 +900,17 @@ mod tests {
         });
         let chain = chain.expect("source filter chain");
         assert_eq!(chain.hook, Some(NfHook::Prerouting));
+    }
+
+    #[test]
+    fn nested_source_filter_does_not_replace_forwarding_policy() {
+        let rendered =
+            render(NatState::source_filter(test_pool_v6()).build_install());
+        assert!(rendered.contains(PREROUTING_CHAIN), "{rendered}");
+        assert!(rendered.contains(r#""@cell_src""#), "{rendered}");
+        assert!(!rendered.contains(FORWARD_CHAIN), "{rendered}");
+        assert!(!rendered.contains(POSTROUTING_CHAIN), "{rendered}");
+        assert!(!rendered.contains(r#""accept""#), "{rendered}");
     }
 
     #[test]

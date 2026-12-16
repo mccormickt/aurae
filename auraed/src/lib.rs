@@ -94,7 +94,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::server::Connected;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tracing::{error, info, trace, warn};
-use vms::VmService;
+use vms::{VmControlToken, VmService};
 
 mod auraed_path;
 mod cells;
@@ -166,7 +166,8 @@ impl Default for AuraedRuntime {
 ///
 /// `net_config` configures the endpoint of a daemon that runs in its own
 /// network namespace. `host_ipam_config` enables host networking for
-/// isolated cells.
+/// isolated cells. `vm_control_token` authorizes a nested auraed to proxy VM
+/// requests to its host; a host daemon passes `None`.
 pub async fn run(
     runtime: AuraedRuntime,
     socket: Option<String>,
@@ -174,6 +175,7 @@ pub async fn run(
     nested: bool,
     net_config: Option<NetworkConfig>,
     host_ipam_config: Option<IpamConfig>,
+    vm_control_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     async fn inner<T, IO, IE>(
         runtime: &AuraedRuntime,
@@ -181,6 +183,8 @@ pub async fn run(
         socket_stream: T,
         log_channel: LogChannel,
         host_ipam_config: Option<IpamConfig>,
+        net_config: Option<NetworkConfig>,
+        vm_control_token: Option<VmControlToken>,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
         T: tokio_stream::Stream<Item = Result<IO, IE>> + Send + 'static,
@@ -264,38 +268,59 @@ pub async fn run(
         // context there is no cell networking. The value stays
         // `None`. `CellService` then refuses an allocation with
         // `isolate_network` set.
-        let network: Option<Network> = if context == AuraeContext::Daemon {
-            match host_ipam_config {
+        //
+        // `Network` is a cheap clonable handle to shared state.
+        // `CellService`, which owns the netkit endpoint of each cell, and
+        // `VmService`, which owns the routed TAP of each VM, hold their own
+        // clones of it. Both use one pool. The IPAM key prefixes
+        // `cell:<name>` and `vm:<id>` keep the two key spaces separate.
+        let network: Option<Network> = match context {
+            AuraeContext::Daemon => match host_ipam_config {
                 Some(config) => match Network::connect(config) {
                     Ok(net) => match net.init_host_network().await {
                         Ok(()) => Some(net),
                         Err(e) => {
                             error!(
-                                "Cell networking unavailable: {e}. Cells with \
-                             isolate_network=true cannot be allocated."
+                                "Cell networking unavailable: {e}. Cells \
+                                     with isolate_network=true cannot be \
+                                     allocated."
                             );
                             None
                         }
                     },
                     Err(e) => {
                         error!(
-                            "Failed to connect to netlink for cell networking: \
-                         {e}. Cells with isolate_network=true cannot start \
-                         without it."
+                            "Failed to connect to netlink for cell \
+                                 networking: {e}. Cells with \
+                                 isolate_network=true cannot start without it."
                         );
                         None
                     }
                 },
                 None => None,
+            },
+            // A nested auraed in an isolated cell builds its own `Network`
+            // from the delegated prefix of that cell. It can then host VMs
+            // in the block that the host gave to the cell. Its rtnetlink
+            // handle binds to the netns of the cell, where it already runs.
+            // Without the `--net-*` flags the cell has no isolated network,
+            // the value stays `None`, and the daemon refuses each VM RPC.
+            // `build_nested_network` also installs the per-child source
+            // filter inside this cell's network namespace.
+            AuraeContext::Cell => {
+                build_nested_network(net_config.as_ref()).await
             }
-        } else {
-            None
+            _ => None,
         };
 
         let cell_service =
             CellService::new(observe_service.clone(), network.clone());
         let cell_service_server = CellServiceServer::new(cell_service.clone());
         health_reporter.set_serving::<CellServiceServer<CellService>>().await;
+
+        // VmService shares the cell store with CellService so it can proxy
+        // `cell_name`-scoped VM RPCs into a nested auraed.
+        let cells_handle = cell_service.cells_handle();
 
         let discovery_service = DiscoveryService::new();
         let discovery_service_server =
@@ -318,7 +343,18 @@ pub async fn run(
             .set_serving::<RuntimeServiceServer<RuntimeService>>()
             .await;
 
-        let vm_service = VmService::new(network);
+        // VMs are hosted by any auraed that has a `Network`: the host
+        // daemon for host VMs, and a nested auraed (seeded above) for VMs
+        // inside its cell. `cell_name`-scoped requests are proxied from the
+        // host into the target cell's nested auraed, which then hosts the VM
+        // locally out of its delegated prefix.
+        let vm_service = VmService::new(
+            network,
+            cells_handle,
+            context,
+            vm_control_token,
+            runtime.library_dir.join("vm"),
+        );
         let vm_service_server = VmServiceServer::new(vm_service.clone());
         health_reporter.set_serving::<VmServiceServer<VmService>>().await;
 
@@ -382,16 +418,66 @@ pub async fn run(
 
     let runtime = AURAED_RUNTIME.get_or_init(|| runtime);
     let log_channel = LogChannel::new(String::from("auraed"));
+    let vm_control_token = vm_control_token.map(VmControlToken::from_secret);
 
+    // `init` consumes `net_config` to configure this auraed's own endpoint
+    // (eth0) from inside its netns; clone it so `inner` can also seed a
+    // nested service `Network`/IPAM from the same delegated prefix.
+    let net_config_for_services = net_config.clone();
     let (context, stream) =
         init::init(verbose, nested, socket, log_channel.clone(), net_config)
             .await;
     match stream {
         SocketStream::Tcp(stream) => {
-            inner(runtime, context, stream, log_channel, host_ipam_config).await
+            inner(
+                runtime,
+                context,
+                stream,
+                log_channel,
+                host_ipam_config,
+                net_config_for_services,
+                vm_control_token,
+            )
+            .await
         }
         SocketStream::Unix(stream) => {
-            inner(runtime, context, stream, log_channel, host_ipam_config).await
+            inner(
+                runtime,
+                context,
+                stream,
+                log_channel,
+                host_ipam_config,
+                net_config_for_services,
+                vm_control_token,
+            )
+            .await
+        }
+    }
+}
+
+/// Build the `Network` of a nested auraed from the prefix delegated to its
+/// cell. Return `None` if the cell has no network, the prefix has no room for
+/// VM addresses, or setup fails.
+async fn build_nested_network(
+    net_config: Option<&NetworkConfig>,
+) -> Option<Network> {
+    let net_config = net_config?;
+    let Some(ipam_config) = net_config.nested_ipam_config() else {
+        warn!(
+            "Cell's delegated prefix (/{}) is too narrow to sub-delegate VM \
+             addresses; VMs cannot be hosted in this cell.",
+            net_config.delegated_prefix_len_v6
+        );
+        return None;
+    };
+    match Network::connect_in_cell(ipam_config).await {
+        Ok(net) => Some(net),
+        Err(e) => {
+            error!(
+                "Failed to set up nested cell networking: {e}. VMs cannot be \
+                 hosted in this cell."
+            );
+            None
         }
     }
 }
