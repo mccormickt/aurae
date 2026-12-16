@@ -96,6 +96,10 @@ impl VmService {
         }
     }
 
+    pub(crate) fn networking_available(&self) -> bool {
+        self.network.is_some()
+    }
+
     /// Keep a complete mutation and its cache lock on one OS thread. Dropping
     /// the RPC future does not interrupt setup, rollback or allocation release.
     /// This thread is separate from the VMM and from Tokio's shared workers.
