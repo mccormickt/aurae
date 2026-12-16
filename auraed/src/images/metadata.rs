@@ -196,6 +196,9 @@ pub struct ImageRecord {
     pub manifest_list_digest: Option<String>,
     /// OCI image configuration blob SHA-256 digest.
     pub config_digest: String,
+    /// Original layer blobs and any earlier encodings of this same image ID.
+    #[serde(default)]
+    pub additional_blobs: BTreeSet<String>,
     /// Canonical repository tags referencing this image.
     #[serde(default)]
     pub repo_tags: Vec<String>,
@@ -239,7 +242,7 @@ pub struct RemovalOutcome {
     pub removed: bool,
     /// Layer `diff_id`s no longer referenced by any remaining image.
     pub unreferenced_diff_ids: Vec<String>,
-    /// Blob digests (manifests and configs) no longer referenced by any remaining image.
+    /// Blob digests (manifests, configs and layers) no longer referenced by any image.
     pub unreferenced_blobs: Vec<String>,
 }
 
@@ -303,6 +306,16 @@ impl ImageIndex {
         }
 
         if let Some(existing) = self.images.get(&record.id) {
+            // The same config can be published with differently compressed layers.
+            record
+                .additional_blobs
+                .extend(existing.additional_blobs.iter().cloned());
+            record
+                .additional_blobs
+                .extend(existing.manifest_list_digest.clone());
+            let _ = record
+                .additional_blobs
+                .insert(existing.manifest_digest.clone());
             let mut merged_tags: BTreeSet<String> =
                 existing.repo_tags.iter().cloned().collect();
             for tag in &record.repo_tags {
@@ -377,6 +390,7 @@ impl ImageIndex {
             None => self.images.values().cloned().collect(),
         }
     }
+
     /// Removes an image or tag reference and reports unreferenced layers and blobs for GC.
     ///
     /// Removing by tag untags only that tag when other tags still reference the same image ID.
@@ -419,6 +433,7 @@ impl ImageIndex {
         let unreferenced_diff_ids = self.unreferenced_layers(&target.diff_ids);
         let mut candidate_blobs =
             vec![target.manifest_digest, target.config_digest];
+        candidate_blobs.extend(target.additional_blobs);
         if let Some(list_digest) = target.manifest_list_digest {
             candidate_blobs.push(list_digest);
         }
@@ -456,6 +471,7 @@ impl ImageIndex {
         for img in self.images.values() {
             let _ = referenced.insert(img.manifest_digest.as_str());
             let _ = referenced.insert(img.config_digest.as_str());
+            referenced.extend(img.additional_blobs.iter().map(String::as_str));
             if let Some(list_digest) = img.manifest_list_digest.as_deref() {
                 let _ = referenced.insert(list_digest);
             }
@@ -618,6 +634,7 @@ mod tests {
                 config_digest: id,
                 manifest_digest: sha256_digest(&[config[1]]),
                 manifest_list_digest: None,
+                additional_blobs: BTreeSet::new(),
                 repo_tags: vec![tag.clone()],
                 repo_digests: vec![],
                 diff_ids: vec![],

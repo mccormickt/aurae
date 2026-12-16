@@ -21,31 +21,87 @@ pub mod metadata;
 pub mod pull;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use self::error::{StoreError, StoreResult};
-#[cfg(test)]
-use self::metadata::sha256_digest;
 use self::metadata::{
     FsUsage, ImageIndex, ImageRecord, LayerMeta, StoreLayout,
-    atomic_write_bytes, remove_tree_if_exists,
+    atomic_write_bytes, remove_tree_if_exists, sha256_digest,
 };
 use self::pull::{
     OciClientFactory, default_oci_client_config, ensure_layer_unpacked,
-    open_registry_layer_stream, parse_image_reference,
-    pull_manifest_and_config,
+    parse_image_reference, pull_layer, pull_manifest_and_config,
 };
 use nix::sys::statvfs::statvfs;
 use oci_client::Reference;
 use oci_client::client::ClientConfig;
-#[cfg(test)]
-use oci_client::manifest::OciImageManifest;
+use oci_client::manifest::{
+    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE,
+    IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciImageManifest,
+};
 use oci_spec::image::ImageConfiguration;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(test)]
-use tokio::io::AsyncRead;
+use tokio::fs::File;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::RwLock;
+
+/// Open files pin the exact blobs across concurrent GC without a store lock.
+#[derive(Debug)]
+pub(crate) struct ImageExport {
+    pub manifest_digest: String,
+    pub manifest: Vec<u8>,
+    pub config: Vec<u8>,
+    pub layers: Vec<File>,
+}
+
+const MAX_METADATA_BYTES: u64 = 3 * 1024 * 1024;
+
+fn transfer_manifest(
+    manifest: &[u8],
+    config: &[u8],
+) -> StoreResult<OciImageManifest> {
+    if manifest.len() + config.len() > MAX_METADATA_BYTES as usize {
+        return Err(StoreError::InvalidImage("image metadata too large"));
+    }
+    let manifest: OciImageManifest =
+        serde_json::from_slice(manifest).map_err(|source| {
+            StoreError::Serialization {
+                context: "parsing local manifest".into(),
+                source,
+            }
+        })?;
+    if manifest.schema_version != 2
+        || !matches!(
+            manifest.media_type.as_deref(),
+            None | Some(OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE)
+        )
+        || !matches!(
+            manifest.config.media_type.as_str(),
+            IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE
+        )
+        || manifest.config.size != config.len() as i64
+    {
+        return Err(StoreError::InvalidImage(
+            "invalid manifest or config descriptor",
+        ));
+    }
+    let mut remaining = 16_i64 * 1024 * 1024 * 1024;
+    if manifest.layers.len() > 128 {
+        return Err(StoreError::InvalidImage("too many layers"));
+    }
+    for layer in &manifest.layers {
+        if layer.size <= 0 || layer.size > remaining {
+            return Err(StoreError::InvalidImage(
+                "invalid or excessive layer size",
+            ));
+        }
+        remaining -= layer.size;
+        let _ = metadata::parse_sha256_hex(&layer.digest)?;
+        let _ = layer::LayerCompression::from_media_type(&layer.media_type)?;
+    }
+    Ok(manifest)
+}
 
 /// Descriptor and async payload source for importing a local layer into `ImageStore`.
 #[cfg(test)]
@@ -69,7 +125,7 @@ impl<R> std::fmt::Debug for LocalLayerSource<R> {
 }
 
 struct CommitImageInput<'a> {
-    reference: &'a Reference,
+    reference: Option<&'a Reference>,
     manifest_digest: &'a str,
     manifest_list_digest: Option<String>,
     config_digest: &'a str,
@@ -164,12 +220,12 @@ impl ImageStore {
         for (descriptor, diff_id) in
             pulled.manifest.layers.iter().zip(diff_ids.iter())
         {
-            let meta = ensure_layer_unpacked(
+            let meta = pull_layer(
                 &self.layout,
+                &client,
+                &reference,
+                descriptor,
                 diff_id,
-                &descriptor.digest,
-                &descriptor.media_type,
-                || open_registry_layer_stream(&client, &reference, descriptor),
             )
             .await?;
             layer_metas.push(meta);
@@ -178,7 +234,7 @@ impl ImageStore {
         let manifest_list_digest =
             pulled.manifest_list.map(|(_, digest)| digest);
         self.commit_image_record(CommitImageInput {
-            reference: &reference,
+            reference: Some(&reference),
             manifest_digest: &pulled.manifest_digest,
             manifest_list_digest,
             config_digest: &pulled.config_digest,
@@ -190,8 +246,73 @@ impl ImageStore {
         .await
     }
 
-    /// Imports a local manifest, image config, and layer streams through the full verification
-    /// and deduplication pipeline without contacting a remote registry.
+    /// Open all layers in manifest order before allowing GC to unlink them.
+    pub(crate) async fn export_image(
+        &self,
+        image_id: &str,
+    ) -> StoreResult<ImageExport> {
+        let _gc_guard = self.gc_lock.read().await;
+        let record = self
+            .index
+            .read()
+            .await
+            .images
+            .get(image_id)
+            .cloned()
+            .ok_or_else(|| StoreError::ImageNotFound(image_id.into()))?;
+        let manifest = self.read_metadata(&record.manifest_digest).await?;
+        let config = self.read_metadata(image_id).await?;
+        let parsed = transfer_manifest(&manifest, &config)?;
+        if parsed.config.digest != image_id {
+            return Err(StoreError::InvalidImage("wrong image ID"));
+        }
+        let mut layers = Vec::with_capacity(parsed.layers.len());
+        for layer in parsed.layers {
+            let path = self.layout.blob_path(&layer.digest)?;
+            let file = File::open(&path)
+                .await
+                .map_err(|e| StoreError::io(&path, e))?;
+            if file
+                .metadata()
+                .await
+                .map_err(|e| StoreError::io(&path, e))?
+                .len()
+                != layer.size as u64
+            {
+                return Err(StoreError::InvalidImage("layer size mismatch"));
+            }
+            layers.push(file);
+        }
+        Ok(ImageExport {
+            manifest_digest: record.manifest_digest,
+            manifest,
+            config,
+            layers,
+        })
+    }
+
+    async fn read_metadata(&self, digest: &str) -> StoreResult<Vec<u8>> {
+        let path = self.layout.blob_path(digest)?;
+        let mut bytes = Vec::new();
+        let file =
+            File::open(&path).await.map_err(|e| StoreError::io(&path, e))?;
+        let _ = file
+            .take(MAX_METADATA_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StoreError::io(&path, e))?;
+        let actual = sha256_digest(&bytes);
+        if actual != digest {
+            return Err(StoreError::DigestMismatch {
+                kind: "image metadata",
+                expected: digest.into(),
+                actual,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Imports a named image from local layer streams for tests.
     #[cfg(test)]
     pub async fn import_local_image<R: AsyncRead + Unpin>(
         &self,
@@ -200,22 +321,59 @@ impl ImageStore {
         config_bytes: &[u8],
         layers: Vec<LocalLayerSource<R>>,
     ) -> StoreResult<ImageRecord> {
+        use futures::StreamExt;
+        use tokio_util::io::{ReaderStream, StreamReader};
+        let manifest = transfer_manifest(manifest_bytes, config_bytes)?;
+        if manifest.layers.len() != layers.len()
+            || manifest.layers.iter().zip(&layers).any(
+                |(descriptor, source)| {
+                    descriptor.digest != source.compressed_digest
+                        || descriptor.media_type != source.media_type
+                },
+            )
+        {
+            return Err(StoreError::InvalidImage(
+                "incorrect local layer descriptors",
+            ));
+        }
+        let stream = futures::stream::iter(layers)
+            .flat_map(|source| ReaderStream::new(source.reader));
+        self.import_image_stream(
+            Some(parse_image_reference(image_ref)?),
+            manifest_bytes,
+            config_bytes,
+            StreamReader::new(stream),
+        )
+        .await
+    }
+
+    /// Import the concatenated layer blobs described by a platform manifest.
+    /// No registry access or second copy of compressed blobs is needed here.
+    pub(crate) async fn import_image_stream<R: AsyncRead + Unpin>(
+        &self,
+        reference: Option<Reference>,
+        manifest_bytes: &[u8],
+        config_bytes: &[u8],
+        mut layers: R,
+    ) -> StoreResult<ImageRecord> {
         let _gc_guard = self.gc_lock.read().await;
-        let reference = parse_image_reference(image_ref)?;
-        let manifest: OciImageManifest = serde_json::from_slice(manifest_bytes)
+        let manifest = transfer_manifest(manifest_bytes, config_bytes)?;
+        let config = serde_json::from_slice::<ImageConfiguration>(config_bytes)
             .map_err(|source| StoreError::Serialization {
-                context: format!("parsing local manifest for {image_ref}"),
+                context: "parsing local config".into(),
                 source,
             })?;
-        let config: ImageConfiguration = serde_json::from_slice(config_bytes)
-            .map_err(|source| {
-            StoreError::Serialization {
-                context: format!("parsing local config for {image_ref}"),
-                source,
-            }
-        })?;
 
         let manifest_digest = sha256_digest(manifest_bytes);
+        if let Some(expected) = reference.as_ref().and_then(Reference::digest)
+            && manifest_digest != expected
+        {
+            return Err(StoreError::DigestMismatch {
+                kind: "manifest",
+                expected: expected.into(),
+                actual: manifest_digest,
+            });
+        }
         let config_digest = sha256_digest(config_bytes);
         if config_digest != manifest.config.digest {
             return Err(StoreError::DigestMismatch {
@@ -226,43 +384,37 @@ impl ImageStore {
         }
 
         let diff_ids = config.rootfs().diff_ids();
-        if manifest.layers.len() != diff_ids.len()
-            || layers.len() != diff_ids.len()
-        {
+        if manifest.layers.len() != diff_ids.len() {
             return Err(StoreError::ManifestLayerCountMismatch {
-                manifest_layers: manifest.layers.len().min(layers.len()),
+                manifest_layers: manifest.layers.len(),
                 diff_ids: diff_ids.len(),
             });
         }
 
-        self.persist_blob(&manifest_digest, manifest_bytes).await?;
-        self.persist_blob(&config_digest, config_bytes).await?;
-
-        let mut layer_metas = Vec::with_capacity(layers.len());
-        for ((descriptor, diff_id), source) in
-            manifest.layers.iter().zip(diff_ids.iter()).zip(layers.into_iter())
-        {
-            if source.compressed_digest != descriptor.digest {
-                return Err(StoreError::DigestMismatch {
-                    kind: "compressed layer",
-                    expected: descriptor.digest.clone(),
-                    actual: source.compressed_digest,
-                });
-            }
-            let reader = source.reader;
+        let mut layer_metas = Vec::with_capacity(diff_ids.len());
+        for (descriptor, diff_id) in manifest.layers.iter().zip(diff_ids) {
             let meta = ensure_layer_unpacked(
                 &self.layout,
                 diff_id,
-                &descriptor.digest,
-                &source.media_type,
-                || async move { Ok(reader) },
+                descriptor,
+                (&mut layers).take(descriptor.size as u64),
             )
             .await?;
             layer_metas.push(meta);
         }
+        if layers
+            .read(&mut [0])
+            .await
+            .map_err(|e| StoreError::io("layer stream", e))?
+            != 0
+        {
+            return Err(StoreError::InvalidImage("trailing layer data"));
+        }
+        self.persist_blob(&manifest_digest, manifest_bytes).await?;
+        self.persist_blob(&config_digest, config_bytes).await?;
 
         self.commit_image_record(CommitImageInput {
-            reference: &reference,
+            reference: reference.as_ref(),
             manifest_digest: &manifest_digest,
             manifest_list_digest: None,
             config_digest: &config_digest,
@@ -428,22 +580,21 @@ impl ImageStore {
         &self,
         input: CommitImageInput<'_>,
     ) -> StoreResult<ImageRecord> {
-        let registry = input.reference.resolve_registry();
-        let repository = input.reference.repository();
-
         let mut repo_tags = Vec::new();
-        if input.reference.digest().is_none() || input.reference.tag().is_some()
-        {
-            let tag = input.reference.tag().unwrap_or("latest");
-            repo_tags.push(format!("{registry}/{repository}:{tag}"));
+        let mut repo_digests = Vec::new();
+        if let Some(reference) = input.reference {
+            let registry = reference.resolve_registry();
+            let repository = reference.repository();
+            if reference.digest().is_none() || reference.tag().is_some() {
+                let tag = reference.tag().unwrap_or("latest");
+                repo_tags.push(format!("{registry}/{repository}:{tag}"));
+            }
+            let top_digest = input
+                .manifest_list_digest
+                .as_deref()
+                .unwrap_or(input.manifest_digest);
+            repo_digests.push(format!("{registry}/{repository}@{top_digest}"));
         }
-
-        let top_digest = input
-            .manifest_list_digest
-            .as_deref()
-            .unwrap_or(input.manifest_digest);
-        let repo_digests =
-            vec![format!("{registry}/{repository}@{top_digest}")];
 
         let layer_bytes: u64 = input
             .layer_metas
@@ -466,6 +617,11 @@ impl ImageStore {
             manifest_digest: input.manifest_digest.to_string(),
             manifest_list_digest: input.manifest_list_digest,
             config_digest: input.config_digest.to_string(),
+            additional_blobs: input
+                .layer_metas
+                .iter()
+                .map(|m| m.compressed_digest.clone())
+                .collect(),
             repo_tags,
             repo_digests,
             diff_ids: input.config.rootfs().diff_ids().clone(),

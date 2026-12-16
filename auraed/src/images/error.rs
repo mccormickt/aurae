@@ -90,6 +90,10 @@ pub enum StoreError {
     #[error("unsupported OCI media type '{0}'")]
     UnsupportedMediaType(String),
 
+    /// The image data does not conform to its OCI descriptors or transfer limits.
+    #[error("invalid OCI image: {0}")]
+    InvalidImage(&'static str),
+
     /// Manifest layer count differs from image configuration `rootfs.diff_ids` count.
     #[error(
         "manifest layer count ({manifest_layers}) does not match config diff_ids count ({diff_ids})"

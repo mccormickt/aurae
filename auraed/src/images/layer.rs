@@ -319,7 +319,7 @@ async fn drain_to_eof<R: AsyncRead + Unpin>(
 /// Once EOF is observed, subsequent reads return `Ok(())` with 0 bytes without
 /// polling the inner reader again (preserving single-EOF stream invariants such
 /// as `oci_client`'s `VerifyingStream`).
-struct Sha256Reader<R> {
+pub(super) struct Sha256Reader<R> {
     inner: R,
     hasher: Sha256,
     bytes_read: u64,
@@ -327,11 +327,11 @@ struct Sha256Reader<R> {
 }
 
 impl<R> Sha256Reader<R> {
-    fn new(inner: R) -> Self {
+    pub(super) fn new(inner: R) -> Self {
         Self { inner, hasher: Sha256::new(), bytes_read: 0, eof: false }
     }
 
-    fn finalize(self) -> (String, u64) {
+    pub(super) fn finalize(self) -> (String, u64) {
         let digest = format!("sha256:{}", hex::encode(self.hasher.finalize()));
         (digest, self.bytes_read)
     }

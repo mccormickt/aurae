@@ -16,7 +16,7 @@
 //! OCI registry pull helpers: authentication, multi-arch platform selection, and streaming pulls.
 
 use super::error::{StoreError, StoreResult};
-use super::layer::{LayerCompression, extract_layer_stream};
+use super::layer::{LayerCompression, Sha256Reader, extract_layer_stream};
 use super::metadata::{
     LayerMeta, StoreLayout, atomic_write_bytes, parse_sha256_hex,
     remove_tree_if_exists, sha256_digest,
@@ -24,8 +24,8 @@ use super::metadata::{
 use oci_client::client::{Certificate, ClientConfig, ClientProtocol};
 use oci_client::manifest::{
     IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciImageIndex,
-    OciImageManifest, OciManifest,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciDescriptor,
+    OciImageIndex, OciImageManifest, OciManifest,
 };
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
@@ -33,7 +33,8 @@ use oci_spec::image::{Arch, ImageConfiguration, Os};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncRead;
+use tokio::fs::File;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio_util::io::StreamReader;
 use tracing::debug;
 use uuid::Uuid;
@@ -320,6 +321,11 @@ pub async fn pull_manifest_and_config(
                         actual: platform_computed,
                     });
                 }
+                if entry.size != platform_raw.len() as i64 {
+                    return Err(StoreError::InvalidImage(
+                        "platform manifest size mismatch",
+                    ));
+                }
                 let image_manifest: OciImageManifest = serde_json::from_slice(
                     &platform_raw,
                 )
@@ -341,6 +347,9 @@ pub async fn pull_manifest_and_config(
 
     let mut config_bytes = Vec::new();
     client.pull_blob(reference, &manifest.config, &mut config_bytes).await?;
+    if manifest.config.size != config_bytes.len() as i64 {
+        return Err(StoreError::InvalidImage("config size mismatch"));
+    }
     let computed_config_digest = sha256_digest(&config_bytes);
     if computed_config_digest != manifest.config.digest {
         return Err(StoreError::DigestMismatch {
@@ -367,19 +376,78 @@ pub async fn pull_manifest_and_config(
     })
 }
 
-/// Ensures an unpacked layer exists for `diff_id`, streaming and extracting it on cache miss.
-pub async fn ensure_layer_unpacked<F, Fut, R>(
+/// A DiffID can have many compressed representations. Retain the exact
+/// registry object, publishing it only after checking both digests.
+pub(super) async fn pull_layer(
+    layout: &StoreLayout,
+    client: &Client,
+    reference: &Reference,
+    descriptor: &OciDescriptor,
+    diff_id: &str,
+) -> StoreResult<LayerMeta> {
+    let path = layout.blob_path(&descriptor.digest)?;
+    if path.is_file() {
+        let file =
+            File::open(&path).await.map_err(|e| StoreError::io(&path, e))?;
+        return ensure_layer_unpacked(
+            layout,
+            diff_id,
+            descriptor,
+            BufReader::new(file),
+        )
+        .await;
+    }
+
+    // A cancelled pull must not leave a partial blob behind.
+    struct PendingBlob(std::path::PathBuf);
+    impl Drop for PendingBlob {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let size = u64::try_from(descriptor.size)
+        .map_err(|_| StoreError::InvalidImage("negative layer size"))?;
+    let stream =
+        open_registry_layer_stream(client, reference, descriptor).await?;
+    let pending = PendingBlob(path.with_extension(Uuid::new_v4().to_string()));
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&pending.0)
+        .await
+        .map_err(|e| StoreError::io(&pending.0, e))?;
+    let actual = tokio::io::copy(&mut stream.take(size + 1), &mut file)
+        .await
+        .map_err(|e| StoreError::io(&pending.0, e))?;
+    if actual != size {
+        return Err(StoreError::InvalidImage("layer size mismatch"));
+    }
+    file.sync_all().await.map_err(|e| StoreError::io(&pending.0, e))?;
+    let _ = file.rewind().await.map_err(|e| StoreError::io(&pending.0, e))?;
+    let meta = ensure_layer_unpacked(
+        layout,
+        diff_id,
+        descriptor,
+        BufReader::new(file),
+    )
+    .await?;
+    tokio::fs::rename(&pending.0, &path)
+        .await
+        .map_err(|e| StoreError::io(&path, e))?;
+    Ok(meta)
+}
+
+/// Always consume and verify the entire supplied stream, even on a DiffID hit.
+pub(super) async fn ensure_layer_unpacked<R: AsyncRead + Unpin>(
     layout: &StoreLayout,
     diff_id: &str,
-    compressed_digest: &str,
-    media_type: &str,
-    open_stream: F,
-) -> StoreResult<LayerMeta>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = StoreResult<R>>,
-    R: AsyncRead + Unpin,
-{
+    descriptor: &OciDescriptor,
+    stream: R,
+) -> StoreResult<LayerMeta> {
+    let compressed_digest = &descriptor.digest;
+    let media_type = &descriptor.media_type;
     let diff_hex = parse_sha256_hex(diff_id)?;
     let _ = parse_sha256_hex(compressed_digest)?;
     let compression = LayerCompression::from_media_type(media_type)?;
@@ -389,8 +457,30 @@ where
     let final_meta = layout.layer_meta_path(diff_id)?;
 
     if final_fs.is_dir() && final_meta.is_file() {
-        debug!(diff_id = %diff_id, "reusing deduplicated unpacked layer");
-        return read_layer_meta(&final_meta).await;
+        let meta = read_layer_meta(&final_meta).await?;
+        // Only reuse a previously verified compressed digest -> DiffID pair.
+        if meta.diff_id == diff_id
+            && meta.compressed_digest == *compressed_digest
+            && meta.media_type == *media_type
+        {
+            let mut reader = Sha256Reader::new(stream);
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                .await
+                .map_err(|e| StoreError::io(&final_meta, e))?;
+            let (actual, size) = reader.finalize();
+            if actual != *compressed_digest {
+                return Err(StoreError::DigestMismatch {
+                    kind: "compressed layer",
+                    expected: compressed_digest.clone(),
+                    actual,
+                });
+            }
+            if size != descriptor.size as u64 {
+                return Err(StoreError::InvalidImage("layer size mismatch"));
+            }
+            debug!(diff_id = %diff_id, "reusing deduplicated unpacked layer");
+            return Ok(meta);
+        }
     }
 
     let staging_root = layout.layers_staging_dir();
@@ -408,7 +498,6 @@ where
             .await
             .map_err(|e| StoreError::io(&staging_fs, e))?;
 
-        let stream = open_stream().await?;
         let stats = extract_layer_stream(
             stream,
             compression,
@@ -417,6 +506,9 @@ where
             &staging_fs,
         )
         .await?;
+        if stats.compressed_size != descriptor.size as u64 {
+            return Err(StoreError::InvalidImage("layer size mismatch"));
+        }
 
         let meta = LayerMeta {
             diff_id: stats.diff_id,
@@ -438,10 +530,10 @@ where
         match tokio::fs::rename(&staging_dir, &final_dir).await {
             Ok(()) => Ok(meta),
             Err(err) => {
-                // Another concurrent pull may have committed this exact diff_id first.
+                // Another pull or another encoding already supplied these files.
                 if final_fs.is_dir() && final_meta.is_file() {
                     let _ = remove_tree_if_exists(&staging_dir).await;
-                    read_layer_meta(&final_meta).await
+                    Ok(meta)
                 } else {
                     Err(StoreError::io(&final_dir, err))
                 }

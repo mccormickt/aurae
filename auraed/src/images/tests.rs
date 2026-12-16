@@ -758,13 +758,24 @@ fn multiarch_platform_resolution_work_as_expected() {
 }
 
 #[tokio::test]
-async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_registry()
- {
+async fn pull_image_rejects_invalid_reference() {
+    let temp = TempDir::new().expect("tempdir");
+    let store =
+        ImageStore::open(temp.path().join("lib"), temp.path().join("run"))
+            .expect("open store");
+    let bad_ref =
+        store.pull_image("INVALID:::REF", &RegistryAuth::Anonymous).await;
+    assert!(matches!(bad_ref, Err(StoreError::InvalidReference { .. })));
+}
+
+pub(crate) async fn pull_multiarch_fixture(
+    temp: &TempDir,
+    listener: tokio::net::TcpListener,
+) -> (ImageStore, String, ImageRecord) {
     use oci_client::client::ClientProtocol;
     use oci_client::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE;
     use tokio::io::AsyncReadExt;
 
-    let temp = TempDir::new().expect("tempdir");
     let mut client_cfg = default_oci_client_config();
     client_cfg.protocol = ClientProtocol::Http;
 
@@ -775,15 +786,6 @@ async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_reg
     )
     .expect("open store");
 
-    let bad_ref =
-        store.pull_image("INVALID:::REF", &RegistryAuth::Anonymous).await;
-    assert!(matches!(bad_ref, Err(StoreError::InvalidReference { .. })));
-
-    // Spin up a minimal local HTTP OCI registry if loopback binding is permitted.
-    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
-    else {
-        return;
-    };
     let addr = listener.local_addr().expect("local addr");
 
     let tar_bytes = build_tar_archive(&[TarEntrySpec::file(
@@ -888,6 +890,7 @@ async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_reg
         .await
         .expect("pull_image from local mock registry");
     server.abort();
+    let _ = server.await;
 
     assert_eq!(record.id, config_digest);
     assert_eq!(record.manifest_digest, manifest_digest);
@@ -902,6 +905,18 @@ async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_reg
     let store =
         ImageStore::open(temp.path().join("lib"), temp.path().join("run"))
             .expect("reopen offline");
+    (store, image_ref, record)
+}
+
+#[tokio::test]
+async fn pull_multiarch_from_local_registry_retains_original_blob_until_gc() {
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await
+    else {
+        return;
+    };
+    let temp = TempDir::new().expect("tempdir");
+    let (store, image_ref, record) =
+        pull_multiarch_fixture(&temp, listener).await;
     let (_cfg, layer_dirs) = store
         .resolve_image_layers(&image_ref)
         .await
@@ -910,6 +925,18 @@ async fn pull_image_rejects_invalid_reference_and_pulls_multiarch_from_local_reg
         std::fs::read(layer_dirs[0].join("hello.txt")).expect("hello"),
         b"pulled-from-registry"
     );
+    let mut export = store.export_image(&record.id).await.expect("export");
+    let manifest =
+        transfer_manifest(&export.manifest, &export.config).expect("manifest");
+    let digest = &manifest.layers[0].digest;
+    let blob = store.layout().blob_path(digest).expect("blob path");
+    assert!(blob.is_file());
+    assert!(store.remove_image(&record.id).await.expect("remove image"));
+    assert!(!blob.exists());
+    let mut bytes = Vec::new();
+    let _ =
+        export.layers[0].read_to_end(&mut bytes).await.expect("pinned blob");
+    assert_eq!(&sha256_digest(&bytes), digest);
 }
 
 #[tokio::test]
@@ -1254,8 +1281,19 @@ async fn image_store_dedup_persistence_reload_fs_info_and_refcounted_gc() {
     assert_eq!(rec_a.repo_tags, vec!["example.io/demo/app:v1"]);
     assert!(rec_a.size > 0);
 
-    // Import image B sharing `shared_diff`: pass corrupt bytes for the shared layer
-    // to prove layer deduplication skips re-reading/re-extracting already unpacked layers.
+    // A cached DiffID must not permit corrupt input or desynchronize the next layer.
+    let bad = store
+        .import_image_stream(
+            None,
+            &manifest_b,
+            &config_b,
+            Cursor::new(vec![0; shared_gz.len()]),
+        )
+        .await;
+    assert!(matches!(
+        bad,
+        Err(StoreError::DigestMismatch { kind: "compressed layer", .. })
+    ));
     let rec_b = store
         .import_local_image(
             "example.io/demo/app:v2",
@@ -1265,7 +1303,7 @@ async fn image_store_dedup_persistence_reload_fs_info_and_refcounted_gc() {
                 LocalLayerSource {
                     compressed_digest: shared_comp.clone(),
                     media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
-                    reader: Cursor::new(b"not-even-gzip".to_vec()),
+                    reader: Cursor::new(shared_gz.clone()),
                 },
                 LocalLayerSource {
                     compressed_digest: layer_b_comp.clone(),
@@ -1290,12 +1328,12 @@ async fn image_store_dedup_persistence_reload_fs_info_and_refcounted_gc() {
                 LocalLayerSource {
                     compressed_digest: shared_comp.clone(),
                     media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
-                    reader: Cursor::new(Vec::new()),
+                    reader: Cursor::new(shared_gz),
                 },
                 LocalLayerSource {
                     compressed_digest: layer_b_comp.clone(),
                     media_type: IMAGE_LAYER_MEDIA_TYPE.to_string(),
-                    reader: Cursor::new(Vec::new()),
+                    reader: Cursor::new(layer_b_tar),
                 },
             ],
         )
@@ -1473,9 +1511,13 @@ async fn remove_image_deletes_layers_containing_readonly_directories() {
     let staging_err = ensure_layer_unpacked(
         store.layout(),
         &wrong_diff,
-        &comp_digest,
-        IMAGE_LAYER_GZIP_MEDIA_TYPE,
-        || async move { Ok(Cursor::new(gz_bytes)) },
+        &OciDescriptor {
+            digest: comp_digest,
+            media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.into(),
+            size: gz_bytes.len() as i64,
+            ..Default::default()
+        },
+        Cursor::new(gz_bytes),
     )
     .await
     .expect_err("wrong diff_id must fail");

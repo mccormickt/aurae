@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package aurae.containers.v0;
+
+option go_package = "github.com/aurae-runtime/ae/client/pkg/api/v0/containers;containersv0";
+
+// Internal host-to-pod transport on the authenticated guest channel.
+service ContainerImageDeliveryService {
+  rpc Deliver(stream DeliverRequest) returns (DeliverResponse) {}
+}
+
+message ImageHeader {
+  string image_id = 1; // SHA-256 digest of config
+  string manifest_digest = 2;
+  bytes manifest = 3; // Original platform manifest, not the parent index
+  bytes config = 4;
+}
+
+message DeliverRequest {
+  // One header, then concatenated original layer blobs in manifest order.
+  // Descriptor sizes delimit layers, independent of chunk boundaries.
+  oneof part {
+    ImageHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message DeliverResponse {
+  string image_id = 1;
+}
