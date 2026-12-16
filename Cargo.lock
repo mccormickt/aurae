@@ -155,7 +155,7 @@ dependencies = [
 [[package]]
 name = "arch"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -166,6 +166,7 @@ dependencies = [
  "linux-loader",
  "log",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "uuid",
  "vm-fdt",
@@ -275,7 +276,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "aurae-ebpf-shared"
 version = "0.0.0"
 dependencies = [
- "aya",
+ "aya 0.13.1",
 ]
 
 [[package]]
@@ -285,7 +286,7 @@ dependencies = [
  "anyhow",
  "async-compression",
  "aurae-ebpf-shared",
- "aya",
+ "aya 0.13.1",
  "backoff",
  "base64 0.22.1",
  "block",
@@ -432,14 +433,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d18bc4e506fbb85ab7392ed993a7db4d1a452c71b75a246af4a80ab8c9d2dd50"
 dependencies = [
  "assert_matches",
- "aya-obj",
+ "aya-obj 0.2.1",
  "bitflags 2.13.2",
  "bytes",
  "libc",
  "log",
- "object",
+ "object 0.36.7",
  "once_cell",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "aya"
+version = "0.16.0"
+source = "git+https://github.com/mccormickt/aya?rev=f0471a9bec8d297d6962e8f604dbaf21d4036701#f0471a9bec8d297d6962e8f604dbaf21d4036701"
+dependencies = [
+ "assert_matches",
+ "aya-obj 0.6.0",
+ "bitflags 2.13.2",
+ "hashbrown 0.17.2",
+ "libc",
+ "log",
+ "object 0.40.0",
+ "once_cell",
+ "scopeguard",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aya-build"
+version = "0.2.1"
+source = "git+https://github.com/mccormickt/aya?rev=f0471a9bec8d297d6962e8f604dbaf21d4036701#f0471a9bec8d297d6962e8f604dbaf21d4036701"
+dependencies = [
+ "anyhow",
+ "cargo_metadata",
+ "rustc_version",
+ "which 8.0.7",
 ]
 
 [[package]]
@@ -452,8 +481,19 @@ dependencies = [
  "core-error",
  "hashbrown 0.15.2",
  "log",
- "object",
+ "object 0.36.7",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "aya-obj"
+version = "0.6.0"
+source = "git+https://github.com/mccormickt/aya?rev=f0471a9bec8d297d6962e8f604dbaf21d4036701#f0471a9bec8d297d6962e8f604dbaf21d4036701"
+dependencies = [
+ "bytes",
+ "log",
+ "object 0.40.0",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -614,7 +654,7 @@ dependencies = [
 [[package]]
 name = "block"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -706,6 +746,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "camino"
+version = "1.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbad30e4b4c14a39e3cc8aed085a12a327257c316619c93581e017bc52be591"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "capacity_builder"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -732,6 +781,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd1ddba47aba30b6a889298ad0109c3b8dcb0e8fc993b459daa7067d46f865e0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cargo-platform"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd0061da739915fae12ea00e16397555ed4371a6bb285431aab930f61b0aa4ba"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "cargo_metadata"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef987d17b0a113becdd19d3d0022d04d7ef41f9efe4f3fb63ac44ba61df3ade9"
+dependencies = [
+ "camino",
+ "cargo-platform",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1417,7 +1490,7 @@ dependencies = [
 [[package]]
 name = "devices"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "acpi_tables",
  "anyhow",
@@ -1600,7 +1673,7 @@ dependencies = [
 [[package]]
 name = "event_monitor"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "flume",
  "libc",
@@ -1926,6 +1999,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "equivalent",
+ "foldhash 0.2.0",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2107,12 +2190,11 @@ dependencies = [
 [[package]]
 name = "hypervisor"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
  "arc-swap",
  "bitfield-struct",
- "byteorder",
  "concat-idents",
  "kvm-bindings",
  "kvm-ioctls",
@@ -2402,12 +2484,12 @@ checksum = "cb56e1aa765b4b4f3aadfab769793b7087bb03a4ea4920644a6d238e2df5b9ed"
 
 [[package]]
 name = "indexmap"
-version = "2.8.0"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3954d50fe15b02142bf25d3b8bdadb634ec3948f103d04ffe3031bc8fe9d7058"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
- "hashbrown 0.15.2",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -2427,9 +2509,9 @@ checksum = "ccb1839dadf7e92244d8ae02a6b60f8d120c5674341dc18d401b715809641667"
 
 [[package]]
 name = "iommufd-ioctls"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1554a76cd851e90d53dadf754044a0d7c99797d7b9375fdb04e9cd60064320bb"
+checksum = "848d491b399f8551129347bb949870eb3eee2b390e435dc29570a902e166f353"
 dependencies = [
  "iommufd-bindings",
  "libc",
@@ -2819,8 +2901,10 @@ dependencies = [
 [[package]]
 name = "net_util"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
+ "aya 0.16.0",
+ "aya-build",
  "epoll",
  "getrandom 0.4.4",
  "libc",
@@ -3060,6 +3144,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.17.2",
+ "indexmap",
+ "memchr",
+]
+
+[[package]]
 name = "oci-client"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3157,7 +3253,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "option_parser"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -3249,12 +3345,13 @@ dependencies = [
 [[package]]
 name = "pci"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "byteorder",
  "hypervisor",
+ "iommufd-ioctls",
  "libc",
  "log",
  "serde",
@@ -3693,7 +3790,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 [[package]]
 name = "rate_limiter"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "epoll",
  "libc",
@@ -4158,6 +4255,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "seq-macro"
@@ -4292,7 +4393,7 @@ dependencies = [
 [[package]]
 name = "serial_buffer"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 
 [[package]]
 name = "serial_test"
@@ -5494,10 +5595,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 [[package]]
 name = "tpm"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
- "libc",
  "log",
  "thiserror 2.0.18",
  "vmm-sys-util",
@@ -5506,7 +5606,7 @@ dependencies = [
 [[package]]
 name = "tracer"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 
 [[package]]
 name = "tracing"
@@ -5803,19 +5903,20 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfio-bindings"
-version = "0.6.3"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92982da90461a5808f78d9eb9b0c116da94bf52fbb0791784b64fc300f274c2a"
+checksum = "01ac6d51577178c2d364280bba14d43efaa948ff5557182c0fa0757207642af2"
 dependencies = [
  "vmm-sys-util",
 ]
 
 [[package]]
 name = "vfio-ioctls"
-version = "0.9.1"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2396defd43c9024f798c272fd9ad2cc4278e71a1121597c2facb2c7a5fad667"
+checksum = "eaeeedbd6dd200213f7a809ed87715c46386590b6035d5f28c7bf72728f446cc"
 dependencies = [
+ "bitflags 2.13.2",
  "byteorder",
  "iommufd-bindings",
  "iommufd-ioctls",
@@ -5831,9 +5932,9 @@ dependencies = [
 
 [[package]]
 name = "vfio_user"
-version = "0.1.6"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea835ab081b29468de55d5066532fc19c99a3ed04b57ea66dfea40559b651070"
+checksum = "a5f9129c7d9f69f291593c7eb31831e02e65f2e824cf00376d310d30ac894d69"
 dependencies = [
  "bitflags 2.13.2",
  "enumn",
@@ -5870,7 +5971,7 @@ checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 [[package]]
 name = "virtio-devices"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
  "block",
@@ -5917,7 +6018,7 @@ dependencies = [
 [[package]]
 name = "vm-allocator"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "arch",
  "libc",
@@ -5929,7 +6030,7 @@ dependencies = [
 [[package]]
 name = "vm-device"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "hypervisor",
  "serde",
@@ -5960,7 +6061,7 @@ dependencies = [
 [[package]]
 name = "vm-migration"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -5976,7 +6077,7 @@ dependencies = [
 [[package]]
 name = "vm-virtio"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "log",
  "virtio-queue",
@@ -5986,7 +6087,7 @@ dependencies = [
 [[package]]
 name = "vmm"
 version = "0.1.0"
-source = "git+https://github.com/cloud-hypervisor/cloud-hypervisor?tag=v54.1#74aeae19cb1ee2c44d33796b0e4e95e1a68e94dd"
+source = "git+https://github.com/mccormickt/cloud-hypervisor?rev=adb285f2e0c84eacd5cb952ae4de16911ddaad0a#adb285f2e0c84eacd5cb952ae4de16911ddaad0a"
 dependencies = [
  "acpi_tables",
  "anyhow",
@@ -6206,6 +6307,15 @@ dependencies = [
  "home",
  "rustix 0.38.44",
  "winsafe",
+]
+
+[[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

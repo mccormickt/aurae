@@ -75,6 +75,8 @@ impl From<VmSpec> for vmm::vm_config::VmConfig {
                 nested: true,
                 core_scheduling: CoreScheduling::default(),
                 profile: Default::default(),
+                #[cfg(target_arch = "x86_64")]
+                cpuid_overrides: Vec::new(),
             },
             memory: MemoryConfig {
                 size: u64::from(spec.memory_size) << 20,
@@ -173,6 +175,12 @@ impl From<NetSpec> for vmm::vm_config::NetConfig {
                 id: Some(spec.id),
                 ..PciDeviceCommonConfig::default()
             },
+            backend: vmm::vm_config::NetBackend::Tap,
+            xdp_external: false,
+            xdp_iface: None,
+            xdp_peer: None,
+            xdp_skb: false,
+            xdp_zerocopy: false,
             tap: spec.tap,
             ip: None,
             mask: None,
@@ -500,6 +508,8 @@ mod tests {
         assert_eq!(cfg.mask, None);
         assert_eq!(cfg.tap.as_deref(), Some("vm-7"));
         assert_eq!(cfg.pci_common.id.as_deref(), Some("guest:primary"));
+        assert_eq!(cfg.backend, vmm::vm_config::NetBackend::Tap);
+        assert!(!cfg.xdp_external);
     }
 
     /// `MountSpec` → `DiskConfig` carries the host path and `read_only`
@@ -519,7 +529,7 @@ mod tests {
     #[test]
     fn vm_spec_to_vm_config_round_trip_preserves_core_fields() {
         let spec = sample_vm_spec();
-        let cfg: vmm::vm_config::VmConfig = spec.into();
+        let mut cfg: vmm::vm_config::VmConfig = spec.into();
 
         assert_eq!(cfg.cpus.boot_vcpus, 2);
         assert_eq!(cfg.cpus.max_vcpus, 2);
@@ -542,6 +552,8 @@ mod tests {
         let nets = cfg.net.as_ref().expect("net");
         assert_eq!(nets.len(), 1);
         assert!(cfg.landlock_enable);
+        let _ =
+            cfg.validate().expect("generated VM configuration must be valid");
     }
 
     #[test]
