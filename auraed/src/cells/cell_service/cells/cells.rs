@@ -13,7 +13,9 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
-use super::{Cell, CellName, CellSpec, CellsError, Result, cgroups::Cgroup};
+use super::{
+    Cell, CellName, CellSpec, CellsError, Result, ShutdownMode, cgroups::Cgroup,
+};
 use crate::cells::cell_service::cells::cells_cache::CellsCache;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -209,49 +211,15 @@ impl Cells {
         Err(CellsError::CgroupNotFound { cell_name: cell_name.clone() })
     }
 
-    /// Free all cells concurrently, allowing each to perform its own netlink + process-reap work        
-    pub(crate) async fn broadcast_free(&mut self) {
-        let results =
-            futures::future::join_all(self.cache.values_mut().map(|cell| {
-                let name = cell.name().clone();
-                async move { (name, cell.free().await.is_ok()) }
-            }))
-            .await;
-
-        for (cell_name, freed) in results {
-            if freed {
-                let _ = self.cache.remove(&cell_name);
-            }
-        }
-    }
-
-    pub(crate) fn broadcast_kill(&mut self) {
-        let killed_cells = self.do_broadcast_sync(|cell| cell.kill());
-
-        for cell_name in killed_cells {
-            let _ = self.cache.remove(&cell_name);
-        }
-    }
-
-    fn do_broadcast_sync<F>(&mut self, f: F) -> Vec<CellName>
-    where
-        F: Fn(&mut Cell) -> Result<()>,
-    {
-        self.cache
-            .values_mut()
-            .flat_map(|cell| {
-                f(cell)?;
-
-                // We clone here because we need a way to reference the cell
-                // for the loop to remove it from the cache. Instead of
-                // cloning, we could make [Cell::state] `pub(crate)` and
-                // check the state of the cell, removing the ones in the
-                // [CellState::Freed] state, but that would expose internal
-                // functionality of the cell. We could also create an
-                // `is_freed` fn on the cell.
-                Ok::<_, CellsError>(cell.name().clone())
-            })
-            .collect()
+    /// Finish every sibling before returning the first failure. Only failed
+    /// cells stay in the cache for a retry.
+    pub(crate) async fn broadcast(&mut self, mode: ShutdownMode) -> Result<()> {
+        let results = futures::future::join_all(
+            self.cache.values_mut().map(|cell| cell.teardown(mode)),
+        )
+        .await;
+        self.cache.retain(|_, cell| !cell.is_freed());
+        results.into_iter().collect()
     }
 
     /// Sends SIGKILL to every cell without waiting; see [`Self::reap_kill_for_drop`].
@@ -353,6 +321,37 @@ mod tests {
             Err(nix::errno::Errno::ECHILD)
         );
         assert!(!Cgroup::exists(&cell_name));
+    }
+
+    #[tokio::test]
+    async fn broadcast_retries_only_failed_cgroups() {
+        skip_if_not_root!("broadcast_retries_only_failed_cgroups");
+        skip_if_seccomp!("broadcast_retries_only_failed_cgroups");
+        let _ = AURAED_RUNTIME.set(AuraedRuntime::default());
+        let mut cells = Cells::default();
+        let blocked = CellName::random_for_tests();
+        let sibling = CellName::random_for_tests();
+        for name in [&blocked, &sibling] {
+            let _ = cells
+                .allocate(name.clone(), CellSpec::new_for_tests())
+                .await
+                .expect("allocate sibling");
+        }
+        // An unmanaged child prevents removal of the parent cgroup.
+        let path =
+            std::path::Path::new(libcgroups::common::DEFAULT_CGROUP_ROOT)
+                .join(blocked.as_inner())
+                .join("busy");
+        std::fs::create_dir(&path).expect("block cgroup removal");
+        let result = cells.broadcast(ShutdownMode::Forced).await;
+        std::fs::remove_dir(path).expect("unblock cgroup removal");
+        assert!(
+            matches!(result, Err(CellsError::FailedToFreeCell { cell_name, .. }) if cell_name == blocked)
+        );
+        assert!(cells.cache.contains_key(&blocked));
+        assert!(!cells.cache.contains_key(&sibling));
+        cells.broadcast(ShutdownMode::Forced).await.expect("retry cleanup");
+        assert!(cells.cache.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

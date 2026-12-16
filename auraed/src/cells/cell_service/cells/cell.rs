@@ -14,11 +14,10 @@
 \* -------------------------------------------------------------------------- */
 
 use super::{
-    CellName, CellSpec, Cells, CellsCache, CellsError, Result, cgroups::Cgroup,
-    nested_auraed::NestedAuraed,
+    CellName, CellSpec, Cells, CellsCache, CellsError, Result, ShutdownMode,
+    cgroups::Cgroup, nested_auraed::NestedAuraed,
 };
 use client::AuraeSocket;
-use std::io;
 use std::time::Instant;
 use tracing::info;
 
@@ -48,25 +47,6 @@ enum CellState {
 impl Cell {
     pub fn new(cell_name: CellName, cell_spec: CellSpec) -> Self {
         Self { cell_name, spec: cell_spec, state: CellState::Unallocated }
-    }
-
-    /// Signal the nested auraed and delete the cgroup. Shared by
-    /// `free` (graceful `shutdown`) and `kill` (forceful `kill`).
-    fn teardown_process_and_cgroup(
-        cell_name: &CellName,
-        cgroup: &Cgroup,
-        signal: impl FnOnce() -> io::Result<()>,
-    ) -> Result<()> {
-        signal().map_err(|e| CellsError::FailedToKillCellChildren {
-            cell_name: cell_name.clone(),
-            source: e,
-        })?;
-
-        cgroup.delete().map_err(|e| CellsError::FailedToFreeCell {
-            cell_name: cell_name.clone(),
-            source: e,
-        })?;
-        Ok(())
     }
 
     /// Creates the underlying cgroup.
@@ -130,53 +110,35 @@ impl Cell {
         Ok(())
     }
 
-    /// Broadcasts a graceful shutdown signal to all [NestedAuraed] and
-    /// deletes the underlying cgroup and all descendants.
-    ///
-    /// The [Cell::state] will be set to [CellState::Freed] regardless of it's state prior to this call.
-    ///
-    /// A [Cell] should never be reused once in the [CellState::Freed] state.
     pub(crate) async fn free(&mut self) -> Result<()> {
+        self.teardown(ShutdownMode::Graceful).await
+    }
+
+    /// Keep the cell allocated until all descendants and the cgroup are gone.
+    pub(super) async fn teardown(&mut self, mode: ShutdownMode) -> Result<()> {
         if let CellState::Allocated { cgroup, nested_auraed, children } =
             &mut self.state
         {
-            children.broadcast_free().await;
-            nested_auraed.shutdown().await.map_err(|e| {
+            let descendants = children.broadcast(mode).await;
+            nested_auraed.shutdown(mode).await.map_err(|source| {
                 CellsError::FailedToKillCellChildren {
                     cell_name: self.cell_name.clone(),
-                    source: e,
+                    source,
                 }
             })?;
-            cgroup.delete().map_err(|e| CellsError::FailedToFreeCell {
+            descendants?;
+            cgroup.delete().map_err(|source| CellsError::FailedToFreeCell {
                 cell_name: self.cell_name.clone(),
-                source: e,
+                source,
             })?;
         }
 
-        // set cell state to freed, independent of the current state
         self.state = CellState::Freed;
         Ok(())
     }
 
-    /// Sends a [SIGKILL] to the [NestedAuraed], and deletes the underlying cgroup.
-    /// The [Cell::state] will be set to [CellState::Freed] regardless of it's state prior to this call.
-    /// A [Cell] should never be reused once in the [CellState::Freed] state.
-    pub fn kill(&mut self) -> Result<()> {
-        if let CellState::Allocated { cgroup, nested_auraed, children } =
-            &mut self.state
-        {
-            children.broadcast_kill();
-            Self::teardown_process_and_cgroup(&self.cell_name, cgroup, || {
-                nested_auraed.signal_kill()?;
-                nested_auraed.reap_blocking_until(
-                    Instant::now() + super::nested_auraed::REAP_TIMEOUT,
-                )
-            })?;
-        }
-
-        // set cell state to freed, independent of the current state
-        self.state = CellState::Freed;
-        Ok(())
+    pub(super) fn is_freed(&self) -> bool {
+        matches!(self.state, CellState::Freed)
     }
 
     /// Sends SIGKILL to the subtree without waiting; see [`Self::reap_kill_for_drop`].

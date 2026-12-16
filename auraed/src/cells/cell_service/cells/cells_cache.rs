@@ -23,10 +23,6 @@ use super::{Cell, CellName, CellSpec, Result};
 /// `allocate` and `free` are async because cell creation and teardown
 /// perform rtnetlink and IPAM operations under a tokio executor.
 /// `get`/`get_all` stay sync — they don't talk to the kernel.
-///
-/// `broadcast_free` and `broadcast_kill` aren't part of this trait —
-/// they're inherent methods on `Cells` only, called once at daemon
-/// shutdown rather than recursing through the cell tree.
 pub(crate) trait CellsCache {
     /// Calls [Cell::allocate] on a new [Cell] and adds it to it's cache with key [CellName].
     ///

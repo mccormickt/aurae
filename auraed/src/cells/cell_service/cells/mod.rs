@@ -30,6 +30,12 @@ pub mod cgroups;
 mod error;
 mod nested_auraed;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ShutdownMode {
+    Graceful,
+    Forced,
+}
+
 #[derive(Debug, Clone)]
 pub struct CellSpec {
     pub cgroup_spec: CgroupSpec,

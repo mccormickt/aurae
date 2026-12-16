@@ -15,7 +15,7 @@
 
 use super::{
     Result,
-    cells::{CellName, Cells, CellsCache},
+    cells::{CellName, Cells, CellsCache, ShutdownMode},
     error::CellsServiceError,
     executables::Executables,
     validation::{
@@ -179,12 +179,10 @@ impl CellService {
     pub(crate) async fn free_all(&self) -> Result<()> {
         let mut cells = self.cells.lock().await;
 
-        // Attempt to gracefully free all cells
-        cells.broadcast_free().await;
-
-        // The cells that remain failed to shut down for some reason.
-        // Forcefully kill any remaining cells that failed to shut down
-        cells.broadcast_kill();
+        // Only failed cells remain in the cache for the forced pass.
+        if cells.broadcast(ShutdownMode::Graceful).await.is_err() {
+            cells.broadcast(ShutdownMode::Forced).await?;
+        }
 
         Ok(())
     }

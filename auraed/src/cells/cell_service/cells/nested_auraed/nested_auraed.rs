@@ -13,6 +13,7 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
+use super::super::ShutdownMode;
 use super::isolation_controls::{Isolation, IsolationControls};
 use crate::AURAED_RUNTIME;
 use client::AuraeSocket;
@@ -214,18 +215,20 @@ impl NestedAuraed {
         }
     }
 
-    pub async fn shutdown(&mut self) -> io::Result<()> {
+    pub async fn shutdown(&mut self, mode: ShutdownMode) -> io::Result<()> {
         if self.reaped {
             return Ok(());
         }
-        self.send_signal(SIGTERM)?;
-        if self.wait_bounded(REAP_TIMEOUT).await? {
-            return Ok(());
+        if matches!(mode, ShutdownMode::Graceful) {
+            self.send_signal(SIGTERM)?;
+            if self.wait_bounded(REAP_TIMEOUT).await? {
+                return Ok(());
+            }
+            warn!(
+                "Nested auraed pid {} did not exit after SIGTERM; escalating to SIGKILL",
+                self.pid
+            );
         }
-        warn!(
-            "Nested auraed pid {} did not exit after SIGTERM; escalating to SIGKILL",
-            self.pid
-        );
         self.signal_kill()?;
         if !self.wait_bounded(REAP_TIMEOUT).await? {
             return Err(io::ErrorKind::TimedOut.into());
@@ -355,7 +358,7 @@ mod tests {
         assert_eq!(ready, "ready\n");
         let mut nested = nested_for(&child);
         let start = Instant::now();
-        nested.shutdown().await?;
+        nested.shutdown(ShutdownMode::Graceful).await?;
         assert!(start.elapsed() >= REAP_TIMEOUT);
         assert!(start.elapsed() < REAP_TIMEOUT * 2);
         assert_eq!(
@@ -377,8 +380,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
-        nested.signal_kill()?;
-        nested.reap_blocking_until(Instant::now() + REAP_TIMEOUT)?;
+        nested.shutdown(ShutdownMode::Forced).await?;
         assert_eq!(
             child.try_wait().expect_err("child reaped").raw_os_error(),
             Some(libc::ECHILD)
@@ -386,7 +388,7 @@ mod tests {
 
         // No further syscall may depend on the descriptor after a successful reap.
         nested.pidfd = std::fs::File::open("/dev/null")?.into();
-        nested.shutdown().await?;
+        nested.shutdown(ShutdownMode::Graceful).await?;
         nested.signal_kill()?;
         nested.reap_blocking_until(Instant::now())
     }
@@ -399,7 +401,7 @@ mod tests {
 
         let mut other = Command::new("sleep").arg("30").spawn()?;
         nested.pid = Pid::from_raw(other.id() as i32);
-        let result = nested.shutdown().await;
+        let result = nested.shutdown(ShutdownMode::Forced).await;
         let status = other.try_wait();
         let _ = other.kill();
         let _ = other.wait();
