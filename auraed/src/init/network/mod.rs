@@ -35,6 +35,7 @@ use ipnet::Ipv6Net;
 use rtnetlink::Handle;
 use std::collections::HashMap;
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -55,8 +56,8 @@ use cell::CellInterfaceState;
 use host::HostSysctlState;
 use nat::NatManager;
 use netlink::{
-    add_address, add_onlink_default, configure_loopback, rename_link,
-    set_link_up, wait_for_link,
+    add_address, add_onlink_default, configure_loopback,
+    configure_routed_endpoint, rename_link, set_link_up, wait_for_link,
 };
 
 /// Durable kernel ownership marker for Aurae cell primaries.
@@ -106,6 +107,12 @@ pub enum NetworkError {
     TimedOutWaitingForLink { iface: String, timeout_ms: u64 },
     #[error("cell network pool `{pool}` overlaps existing route `{route}`")]
     PoolRouteConflict { pool: Ipv6Net, route: Ipv6Net },
+    #[error(
+        "tap_interfaces mutex poisoned — daemon network state is unrecoverable"
+    )]
+    TapInterfacesPoisoned,
+    #[error("VM TAP `{tap}` is already tracked")]
+    TapAlreadyTracked { tap: String },
     #[error("Failed to rename link `{old}` to `{new}`: {source}")]
     ErrorRenamingLink { old: String, new: String, source: rtnetlink::Error },
     #[error(transparent)]
@@ -130,42 +137,52 @@ struct NetworkInner {
     /// Original host-global sysctl values, captured only after host network
     /// initialization succeeds.
     host_sysctls: Mutex<Option<HostSysctlState>>,
+    /// Source-enforcement state for each routed VM TAP in this netns.
+    tap_interfaces: Mutex<HashMap<String, TapInterfaceState>>,
     /// The IPAM allocator.
     ipam: Ipam,
+}
+
+#[derive(Debug, Clone)]
+struct TapInterfaceState {
+    delegated: Ipv6Net,
+    source_bound: bool,
 }
 
 impl fmt::Debug for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `Handle` does not implement `Debug`. Report the nat state.
         let cell_count = self.cell_interfaces().len();
+        let tap_count = self
+            .inner
+            .tap_interfaces
+            .lock()
+            .expect("tap interfaces mutex poisoned")
+            .len();
         f.debug_struct("Network")
             .field("nat_installed", &self.inner.nat.is_installed())
             .field("cell_interface_count", &cell_count)
+            .field("tap_interface_count", &tap_count)
             .finish()
     }
 }
 
 impl Network {
-    /// Connect to netlink and build the network state of the daemon.
-    ///
-    /// `ipam_config` is the only source of the cell pool.
-    /// [`Self::init_host_network`] reads the pool from the shared IPAM when it
-    /// builds the nft rules. Thus the allocator and the ruleset always use
-    /// the same prefix.
-    ///
-    /// A nested auraed configures its own endpoint. It supplies
-    /// [`IpamConfig::default`] and does not use the allocator.
+    /// Open a netlink connection in the netns of the caller and build a
+    /// `Network` that allocates from `ipam_config`. The host daemon then
+    /// calls [`Self::init_host_network`].
     pub(crate) fn connect(
         ipam_config: IpamConfig,
     ) -> Result<Network, NetworkError> {
         let (connection, handle, _) = rtnetlink::new_connection()?;
         let _ignored = tokio::spawn(connection);
-        Ok(Self {
+        Ok(Network {
             inner: Arc::new(NetworkInner {
                 handle,
                 nat: NatManager::new(),
                 cell_interfaces: Mutex::new(HashMap::new()),
                 host_sysctls: Mutex::new(None),
+                tap_interfaces: Mutex::new(HashMap::new()),
                 ipam: Ipam::new(ipam_config),
             }),
         })
@@ -197,6 +214,125 @@ impl Network {
             .map_err(|e| std::io::Error::other(format!("nft task: {e}")))
             .and_then(|result| result)
             .map_err(NetworkError::Nft)
+    }
+
+    async fn bind_source(
+        &self,
+        iface: &str,
+        delegated: Ipv6Net,
+    ) -> Result<(), NetworkError> {
+        let iface = iface.to_owned();
+        self.nft(move |nat| nat.bind_cell_source(&iface, delegated)).await
+    }
+
+    async fn unbind_source(
+        &self,
+        iface: &str,
+        delegated: Ipv6Net,
+    ) -> Result<(), NetworkError> {
+        let iface = iface.to_owned();
+        self.nft(move |nat| nat.unbind_cell_source(&iface, delegated)).await
+    }
+
+    /// Reserve a unique TAP name for a VM. Cloud Hypervisor creates the
+    /// device with this name at the boot of the VM.
+    /// [`Self::configure_tap_endpoint`] then configures the host side. The
+    /// prefix `vm-` separates a VM tap from a cell netkit interface, which
+    /// uses the prefix `nk-`. The name is shorter than IFNAMSIZ (16).
+    pub(crate) fn reserve_tap_name(&self) -> String {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        format!("vm-{}", &suffix[..8])
+    }
+
+    /// Configure the host side of the routed TAP of a VM after Cloud
+    /// Hypervisor creates it. Before the TAP is brought up, the function
+    /// binds it to its delegated source prefix in nftables. It then adds
+    /// `host/128`, sets the link up, and installs a `dev` route for the
+    /// delegated prefix. Cloud Hypervisor owns the TAP itself.
+    /// It waits a maximum of 5 s for the TAP, because Cloud Hypervisor
+    /// creates the device during the boot of the VM.
+    pub(crate) async fn configure_tap_endpoint(
+        &self,
+        tap: &str,
+        host: Ipv6Addr,
+        delegated: Ipv6Net,
+    ) -> Result<(), NetworkError> {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const POLL: Duration = Duration::from_millis(50);
+        let _ = wait_for_link(&self.inner.handle, tap, TIMEOUT, POLL).await?;
+
+        {
+            let mut guard = self
+                .inner
+                .tap_interfaces
+                .lock()
+                .map_err(|_| NetworkError::TapInterfacesPoisoned)?;
+            if guard.contains_key(tap) {
+                return Err(NetworkError::TapAlreadyTracked {
+                    tap: tap.to_string(),
+                });
+            }
+            let _ = guard.insert(
+                tap.to_string(),
+                TapInterfaceState { delegated, source_bound: false },
+            );
+        }
+
+        if let Err(source) = self.bind_source(tap, delegated).await {
+            if let Ok(mut guard) = self.inner.tap_interfaces.lock() {
+                let _ = guard.remove(tap);
+            }
+            return Err(source);
+        }
+        {
+            let mut guard = self
+                .inner
+                .tap_interfaces
+                .lock()
+                .map_err(|_| NetworkError::TapInterfacesPoisoned)?;
+            let state = guard
+                .get_mut(tap)
+                .ok_or(NetworkError::TapInterfacesPoisoned)?;
+            state.source_bound = true;
+        }
+
+        // Keep the source binding if link configuration fails. The VM
+        // rollback deletes the TAP first, then removes the binding. This
+        // avoids an unguarded interval when Cloud Hypervisor teardown fails.
+        configure_routed_endpoint(&self.inner.handle, tap, host, delegated)
+            .await?;
+        info!(
+            "Configured VM TAP endpoint {tap}: host={host}, guest={delegated}"
+        );
+        Ok(())
+    }
+
+    /// Remove the binding after Cloud Hypervisor stops the VM or exits.
+    /// Keep the entry if cleanup fails so Stop, Start or Free can retry.
+    pub(crate) async fn destroy_tap_endpoint(
+        &self,
+        tap: &str,
+    ) -> Result<(), NetworkError> {
+        let state = {
+            let guard = self
+                .inner
+                .tap_interfaces
+                .lock()
+                .map_err(|_| NetworkError::TapInterfacesPoisoned)?;
+            guard.get(tap).cloned()
+        };
+        let Some(state) = state else { return Ok(()) };
+
+        if state.source_bound {
+            self.unbind_source(tap, state.delegated).await?;
+        }
+        let mut guard = self
+            .inner
+            .tap_interfaces
+            .lock()
+            .map_err(|_| NetworkError::TapInterfacesPoisoned)?;
+        let _ = guard.remove(tap);
+        Ok(())
     }
 
     /// Set up the local NIC of an auraed that runs in its own network namespace. The
@@ -259,9 +395,17 @@ impl Network {
 
         set_link_up(&self.inner.handle, link_index, ETH0).await?;
 
-        // Endpoint identity and prefix delegation are separate contracts.
-        // The endpoint owns one /128; the host routes the delegated block
-        // to it so a nested auraed can sub-delegate addresses to VMs.
+        // Bind only the address of this endpoint at /128, never the full
+        // delegated block. `delegated_prefix_len_v6` is the width of the
+        // block that the host gave to this endpoint. A route realizes that
+        // block: the host routes it to the primary, and a VM-hosting cell
+        // sub-delegates a /128 from it to each TAP with its own dev route.
+        // The block is not on-link on `eth0`. An on-link block would
+        // conflict with those more specific TAP routes, and it would
+        // discard the traffic to an address in the block that no VM uses.
+        // A /128 keeps `eth0` at the one identity address of the endpoint.
+        // The `onlink` default route still reaches the gateway, which is
+        // outside that /128.
         let addr =
             Ipv6Net::new(config.guest_v6, 128).expect("/128 is a valid prefix");
         add_address(&self.inner.handle, link_index, ETH0, addr).await?;
@@ -391,6 +535,26 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_source_binding_does_not_reserve_the_tap_name() {
+        let network = Network::connect(IpamConfig::default()).unwrap();
+        let allocation = network.ipam().allocate("vm:test").unwrap();
+        // Loopback exists without KVM. No filter is installed, so setup
+        // must fail before any address or route changes.
+        for _ in 0..2 {
+            let result = network
+                .configure_tap_endpoint(
+                    "lo",
+                    allocation.host_ip,
+                    allocation.delegated,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(NetworkError::Nft(error)) if error.kind() == std::io::ErrorKind::NotConnected)
+            );
+        }
+    }
 
     /// The nft ruleset must use the same prefix as the allocator. If the
     /// two prefixes differ, each cell loses its egress, and the anti-spoof

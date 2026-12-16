@@ -17,7 +17,7 @@ use anyhow::anyhow;
 use net_util::MacAddr;
 use std::{
     fmt::{self, Display},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -76,7 +76,7 @@ impl From<VmSpec> for vmm::vm_config::VmConfig {
                 profile: Default::default(),
             },
             memory: MemoryConfig {
-                size: (spec.memory_size << 20) as u64,
+                size: u64::from(spec.memory_size) << 20,
                 mergeable: false,
                 hotplug_method: HotplugMethod::default(),
                 hotplug_size: None,
@@ -120,28 +120,56 @@ impl From<VmSpec> for vmm::vm_config::VmConfig {
             platform: None,
             tpm: None,
             preserved_fds: None,
-            landlock_enable: false,
+            landlock_enable: true,
             landlock_rules: None,
         }
     }
 }
 
+/// Network configuration for a VM.
+///
+/// Carries the host-side TAP gateway address (used by Cloud Hypervisor to
+/// configure the host side of the TAP) and the guest-side address +
+/// delegated prefix (passed via kernel cmdline so pid1 inside the guest
+/// configures eth0).
+///
+/// The host-side address is always /128 — the routed point-to-link shape —
+/// even when the device prefix is wider, because the host's view of the TAP
+/// is just one address. Networking is IPv6-only.
 #[derive(Debug, Clone)]
 pub struct NetSpec {
+    /// TAP device name (CH creates it if it doesn't exist).
     pub tap: Option<String>,
-    pub ip: Ipv4Addr,
-    pub mask: Ipv4Addr,
+    /// MAC address for the VM's virtual NIC.
     pub mac: MacAddr,
+    /// Optional host MAC address.
     pub host_mac: Option<MacAddr>,
+    /// Host-side IPv6 address (TAP gateway).
+    pub host_ip_v6: Ipv6Addr,
+    /// Guest-side IPv6 address.
+    pub guest_ip_v6: Ipv6Addr,
+    /// Prefix length of the guest's delegated block. /128 for a VM hosted
+    /// inside a cell (sub-delegated out of the cell's block); /112 for a VM
+    /// the host daemon owns directly (the default device prefix). The guest
+    /// binds `guest_ip_v6` and the host routes the whole block to the TAP.
+    pub prefix_len_v6: u8,
 }
 
 impl From<NetSpec> for vmm::vm_config::NetConfig {
     fn from(spec: NetSpec) -> Self {
+        // `ip`/`mask` stay `None` so Cloud Hypervisor leaves TAP addressing
+        // alone (`open_tap` only calls `set_ip_addr` when an ip is given).
+        // auraed owns the TAP's host address: it must be added with
+        // IFA_F_NODAD, because an address CH adds undergoes DAD, sits
+        // *tentative* on the carrier-up TAP, and a tentative address is
+        // rejected as the dev route's preferred source with EINVAL. The
+        // guest learns its own addressing from the `aurae.*` kernel args,
+        // not from this field.
         vmm::vm_config::NetConfig {
             pci_common: PciDeviceCommonConfig::default(),
             tap: spec.tap,
-            ip: Some(IpAddr::V4(spec.ip)),
-            mask: Some(IpAddr::V4(spec.mask)),
+            ip: None,
+            mask: None,
             mac: Some(spec.mac),
             host_mac: spec.host_mac,
             mtu: None,
@@ -156,16 +184,6 @@ impl From<NetSpec> for vmm::vm_config::NetConfig {
             offload_ufo: false,
             offload_csum: false,
         }
-    }
-}
-
-/// Narrow an optional [`IpAddr`] from the VMM back to the [`Ipv4Addr`] aurae
-/// works with. VMs are always configured with IPv4 addresses, so anything else
-/// falls back to the unspecified address.
-fn to_ipv4(addr: Option<IpAddr>) -> Ipv4Addr {
-    match addr {
-        Some(IpAddr::V4(v4)) => v4,
-        Some(IpAddr::V6(_)) | None => Ipv4Addr::UNSPECIFIED,
     }
 }
 
@@ -207,6 +225,7 @@ pub struct VirtualMachine {
     pub vm: VmSpec,
     pub status: VmStatus,
     manager: Arc<Mutex<Manager>>,
+    deleted: bool,
 }
 
 impl fmt::Debug for VirtualMachine {
@@ -226,19 +245,28 @@ impl Display for VmStatus {
 
 impl VirtualMachine {
     pub fn new(id: VmID, spec: VmSpec) -> Result<Self, anyhow::Error> {
-        let mut manager = Manager::new();
+        let mut manager = Manager::new()?;
         manager.start()?;
 
-        if let Some(sender) = &manager.sender {
+        let created = (|| {
+            let sender = manager.sender.as_ref().ok_or_else(|| {
+                anyhow!("Virtual machine manager not initialized")
+            })?;
             vmm::api::VmCreate
                 .send(
                     manager.events.try_clone()?,
                     sender.clone(),
                     Box::new(spec.clone().into()),
                 )
-                .expect("Failed to send create request");
-        } else {
-            return Err(anyhow!("Virtual machine manager not initialized"));
+                .map_err(|e| anyhow!("Failed to send create request: {e:?}"))
+        })();
+        if let Err(error) = created {
+            return Err(match manager.shutdown() {
+                Ok(()) => error,
+                Err(cleanup) => anyhow!(
+                    "{error:#}; VMM creation rollback failed: {cleanup:#}"
+                ),
+            });
         }
 
         Ok(VirtualMachine {
@@ -246,10 +274,18 @@ impl VirtualMachine {
             vm: spec,
             status: VmStatus(VmState::Created),
             manager: Arc::new(Mutex::new(manager)),
+            deleted: false,
         })
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.status.0 == VmState::Shutdown && !self.deleted
+    }
+
     pub fn start(&mut self) -> Result<(), anyhow::Error> {
+        if self.deleted {
+            return Err(anyhow!("Virtual machine has been deleted"));
+        }
         if let VmState::Running = self.status.0 {
             return Err(anyhow!("Virtual machine already running"));
         }
@@ -267,28 +303,13 @@ impl VirtualMachine {
             return Err(anyhow!("Virtual machine manager not initialized"))?;
         }
 
-        // Update the VM with the network device information if it wasn't provided
-        if self.vm.net.is_empty()
-            && let Some(net) = &self.info()?.net
-        {
-            self.vm.net = net
-                .iter()
-                .map(|n| NetSpec {
-                    tap: n.tap.clone(),
-                    ip: to_ipv4(n.ip),
-                    mask: to_ipv4(n.mask),
-                    mac: n.mac.unwrap_or_else(|| {
-                        MacAddr::from_bytes_unchecked(&[0; 6])
-                    }),
-                    host_mac: n.host_mac,
-                })
-                .collect();
-        }
-
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), anyhow::Error> {
+        if self.deleted {
+            return Err(anyhow!("Virtual machine has been deleted"));
+        }
         if let VmState::Shutdown = self.status.0 {
             return Err(anyhow!("Virtual machine already stopped"));
         }
@@ -310,78 +331,38 @@ impl VirtualMachine {
     }
 
     pub fn delete(&mut self) -> Result<(), anyhow::Error> {
-        if self.status.0 != VmState::Shutdown {
-            self.stop()?;
-        };
-        let manager = self
-            .manager
-            .lock()
-            .map_err(|_| anyhow!("Failed to aquire lock for vm manager"))?;
-
-        if let Some(sender) = &manager.sender {
-            let _ = vmm::api::VmDelete
-                .send(manager.events.try_clone()?, sender.clone(), ())
-                .map_err(|e| anyhow!("Failed to send destroy request: {e}"))?;
+        if self.deleted {
             return Ok(());
         }
-        Err(anyhow!("Virtual machine manager not initialized"))
-    }
-
-    fn info(&self) -> Result<vmm::vm_config::VmConfig, anyhow::Error> {
-        let manager = self
-            .manager
+        self.manager
             .lock()
-            .map_err(|_| anyhow!("Failed to aquire lock for vm manager"))?;
-
-        if let Some(sender) = &manager.sender {
-            let res = vmm::api::VmInfo
-                .send(manager.events.try_clone()?, sender.clone(), ())
-                .map_err(|e| anyhow!("Failed to send info request: {e}"))?;
-            let config = *res.config;
-            return Ok(config.clone());
-        }
-        Err(anyhow!("Virtual machine manager not initialized"))
+            .map_err(|_| anyhow!("VM manager lock poisoned"))?
+            .shutdown()?;
+        self.status = VmStatus(VmState::Shutdown);
+        self.deleted = true;
+        Ok(())
     }
 
-    /// Get a reference to the address of the TAP device for this VM
-    pub fn tap(&self) -> Option<SocketAddr> {
-        let manager = self.manager.lock().ok()?;
-
-        // Retrieve config from the VMM
-        let res = vmm::api::VmInfo
-            .send(manager.events.try_clone().ok()?, manager.sender.clone()?, ())
-            .ok()?;
-        let config = *res.config;
-        let net = config.net.clone()?;
-
-        let iface = net.first()?.tap.clone()?;
-        let scope_id = nix::net::if_::if_nametoindex(iface.as_str()).ok()?;
-
-        // TODO: Make this somehow configurable
-        let addr: SocketAddr = format!("[fe80::2%{scope_id}]:8080")
-            .parse()
-            .expect("failed to parse socket address for aurae client");
-        Some(addr)
+    /// The socket address of the auraed in this VM: the guest IPv6 address
+    /// on the well-known auraed port.
+    pub fn auraed_address(&self) -> Option<SocketAddr> {
+        let net = self.vm.net.first()?;
+        Some(SocketAddr::V6(SocketAddrV6::new(net.guest_ip_v6, 8080, 0, 0)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr},
-        path::PathBuf,
-    };
+    use std::{net::Ipv6Addr, path::PathBuf};
 
     use net_util::MacAddr;
 
-    use crate::vms::virtual_machine::{
-        MountSpec, NetSpec, VirtualMachine, VmID, VmSpec, to_ipv4,
-    };
+    use super::{MountSpec, NetSpec, VirtualMachine, VmID, VmSpec};
 
     #[test]
     fn test_vm_spec_into_vm_config() {
-        let ip = Ipv4Addr::new(192, 168, 249, 2);
-        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let host_ip_v6 = "fd00:ae::1".parse().expect("valid host address");
+        let guest_ip_v6 = "fd00:ae::2".parse().expect("valid guest address");
         let spec = VmSpec {
             memory_size: 1024,
             vcpu_count: 300,
@@ -390,10 +371,11 @@ mod tests {
             mounts: vec![],
             net: vec![NetSpec {
                 tap: Some("tap0".to_string()),
-                ip,
-                mask,
                 mac: MacAddr::local_random(),
                 host_mac: None,
+                host_ip_v6,
+                guest_ip_v6,
+                prefix_len_v6: 128,
             }],
         };
 
@@ -407,25 +389,15 @@ mod tests {
         let net = config.net.as_deref().expect("net config");
         assert_eq!(net.len(), 1);
         assert_eq!(net[0].tap.as_deref(), Some("tap0"));
-        assert_eq!(net[0].ip, Some(IpAddr::V4(ip)));
-        assert_eq!(net[0].mask, Some(IpAddr::V4(mask)));
-        assert_eq!(to_ipv4(net[0].ip), ip);
-        assert_eq!(to_ipv4(net[0].mask), mask);
-    }
-
-    #[test]
-    fn test_to_ipv4_falls_back_to_unspecified() {
-        assert_eq!(to_ipv4(None), Ipv4Addr::UNSPECIFIED);
-        assert_eq!(
-            to_ipv4(Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))),
-            Ipv4Addr::UNSPECIFIED
-        );
     }
 
     #[test]
     #[ignore]
     fn test_create_vm() {
         let id = VmID::new("test_vm");
+        let host_v6 = Ipv6Addr::new(0xfd00, 0x00ae, 0, 0, 0, 0, 0, 0);
+        let guest_v6 = Ipv6Addr::new(0xfd00, 0x00ae, 0, 0, 0, 0, 0, 1);
+
         let spec = VmSpec {
             memory_size: 1024,
             vcpu_count: 4,
@@ -435,6 +407,8 @@ mod tests {
             kernel_args: vec![
                 "console=hvc0".to_string(),
                 "root=/dev/vda1".to_string(),
+                format!("aurae.prefix_v6={guest_v6}/128"),
+                format!("aurae.gw_v6={host_v6}"),
             ],
             mounts: vec![MountSpec {
                 host_path: PathBuf::from("/var/lib/aurae/vm/image/disk.raw"),
@@ -442,10 +416,11 @@ mod tests {
             }],
             net: vec![NetSpec {
                 tap: Some("tap0".to_string()),
-                ip: Ipv4Addr::new(192, 168, 249, 1),
-                mask: Ipv4Addr::new(255, 255, 255, 255),
                 mac: MacAddr::local_random(),
                 host_mac: None,
+                host_ip_v6: host_v6,
+                guest_ip_v6: guest_v6,
+                prefix_len_v6: 128,
             }],
         };
 
@@ -454,11 +429,105 @@ mod tests {
 
         assert!(vm.start().is_ok(), "{:?}", vm);
 
-        // Give the VM some time to boot
         std::thread::sleep(std::time::Duration::from_secs(10));
         assert!(vm.stop().is_ok(), "{:?}", vm);
 
         std::thread::sleep(std::time::Duration::from_secs(5));
         assert!(vm.delete().is_ok(), "{:?}", vm);
+    }
+
+    fn sample_net_spec() -> NetSpec {
+        NetSpec {
+            tap: Some("vm-7".to_string()),
+            mac: MacAddr::local_random(),
+            host_mac: None,
+            host_ip_v6: Ipv6Addr::new(0xfd00, 0xae, 0, 0, 0, 0, 0, 0),
+            guest_ip_v6: Ipv6Addr::new(0xfd00, 0xae, 0, 0, 0, 0, 0, 1),
+            prefix_len_v6: 128,
+        }
+    }
+
+    fn sample_vm_spec() -> VmSpec {
+        VmSpec {
+            memory_size: 512,
+            vcpu_count: 2,
+            kernel_image_path: PathBuf::from("/k/vmlinux.bin"),
+            kernel_args: vec!["console=hvc0".into()],
+            mounts: vec![
+                MountSpec {
+                    host_path: PathBuf::from("/disks/root.raw"),
+                    read_only: true,
+                },
+                MountSpec {
+                    host_path: PathBuf::from("/disks/data.raw"),
+                    read_only: false,
+                },
+            ],
+            net: vec![sample_net_spec()],
+        }
+    }
+
+    /// `NetSpec` → `vmm::vm_config::NetConfig` must NOT hand the host-side
+    /// IP to Cloud Hypervisor: CH would configure it on the TAP itself,
+    /// without IFA_F_NODAD, and the resulting *tentative* address makes the
+    /// kernel reject auraed's dev route (tentative preferred source →
+    /// EINVAL). TAP addressing belongs to auraed alone.
+    #[test]
+    fn net_spec_to_net_config_leaves_tap_addressing_to_auraed() {
+        let spec = sample_net_spec();
+        let cfg: vmm::vm_config::NetConfig = spec.into();
+
+        assert_eq!(cfg.ip, None);
+        assert_eq!(cfg.mask, None);
+        assert_eq!(cfg.tap.as_deref(), Some("vm-7"));
+    }
+
+    /// `MountSpec` → `DiskConfig` carries the host path and `read_only`
+    /// flag through unchanged.
+    #[test]
+    fn mount_spec_to_disk_config_preserves_path_and_readonly() {
+        let spec =
+            MountSpec { host_path: PathBuf::from("/x/y.raw"), read_only: true };
+        let cfg: vmm::vm_config::DiskConfig = spec.into();
+        assert_eq!(cfg.path.as_deref(), Some(std::path::Path::new("/x/y.raw")));
+        assert!(cfg.readonly);
+    }
+
+    /// `VmSpec` → `VmConfig` round-trips CPU, memory, kernel, payload,
+    /// and disk count.
+    #[test]
+    fn vm_spec_to_vm_config_round_trip_preserves_core_fields() {
+        let spec = sample_vm_spec();
+        let cfg: vmm::vm_config::VmConfig = spec.into();
+
+        assert_eq!(cfg.cpus.boot_vcpus, 2);
+        assert_eq!(cfg.cpus.max_vcpus, 2);
+        // memory_size is in MiB; VmConfig stores bytes (size << 20).
+        assert_eq!(cfg.memory.size, 512u64 << 20);
+
+        let payload = cfg.payload.as_ref().expect("payload");
+        assert_eq!(
+            payload.kernel.as_deref(),
+            Some(std::path::Path::new("/k/vmlinux.bin"))
+        );
+        assert_eq!(payload.cmdline.as_deref(), Some("console=hvc0"));
+
+        let disks = cfg.disks.as_ref().expect("disks");
+        assert_eq!(disks.len(), 2);
+        // Root drive is read-only in the sample spec; data drive isn't.
+        assert!(disks[0].readonly);
+        assert!(!disks[1].readonly);
+
+        let nets = cfg.net.as_ref().expect("net");
+        assert_eq!(nets.len(), 1);
+        assert!(cfg.landlock_enable);
+    }
+
+    #[test]
+    fn memory_size_conversion_widens_before_shifting() {
+        let mut spec = sample_vm_spec();
+        spec.memory_size = u32::MAX;
+        let cfg: vmm::vm_config::VmConfig = spec.into();
+        assert_eq!(cfg.memory.size, u64::from(u32::MAX) << 20);
     }
 }

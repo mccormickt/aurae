@@ -43,6 +43,11 @@ pub const DEFAULT_POOL_V6: &str = "fd00:ae::/64";
 /// sub-delegate the remainder to nested VMs.
 pub const DEFAULT_DEVICE_PREFIX_V6: u8 = 112;
 
+/// Cells and VMs share the allocator, but can have the same name.
+pub fn vm_key(vm_id: impl std::fmt::Display) -> String {
+    format!("vm:{vm_id}")
+}
+
 /// The runtime errors of the IPAM allocator. A construction error, for
 /// example a parse error or an invalid prefix range, uses
 /// [`ValidationError`].

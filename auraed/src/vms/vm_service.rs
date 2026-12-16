@@ -38,8 +38,8 @@ pub struct VmService {
 
 impl VmService {
     /// Allocates a new instance of VmService.
-    pub fn new() -> Self {
-        Self { vms: Default::default() }
+    pub fn new(network: Option<crate::init::network::Network>) -> Self {
+        Self { vms: Arc::new(Mutex::new(VirtualMachines::new(network))) }
     }
 
     // TODO: validate requestts
@@ -107,6 +107,7 @@ impl VmService {
 
         let mut vms = self.vms.lock().await;
         vms.delete(&id)
+            .await
             .map_err(|e| VmServiceError::FailedToFreeError { id, source: e })?;
 
         Ok(VmServiceFreeResponse {})
@@ -127,7 +128,7 @@ impl VmService {
         let id = VmID::new(request.vm_id);
 
         let mut vms = self.vms.lock().await;
-        let addr = vms.start(&id).map_err(|e| {
+        let addr = vms.start(&id).await.map_err(|e| {
             VmServiceError::FailedToStartError { id, source: e }
         })?;
 
@@ -150,6 +151,7 @@ impl VmService {
 
         let mut vms = self.vms.lock().await;
         vms.stop(&id)
+            .await
             .map_err(|e| VmServiceError::FailedToStopError { id, source: e })?;
 
         Ok(VmServiceStopResponse {})
@@ -180,7 +182,7 @@ impl VmService {
                         .to_string_lossy()
                         .to_string(),
                     auraed_address: m
-                        .tap()
+                        .auraed_address()
                         .map(|t| t.to_string())
                         .unwrap_or_default(),
                     status: m.status.to_string(),

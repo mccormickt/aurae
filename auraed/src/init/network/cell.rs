@@ -128,12 +128,7 @@ impl Network {
         // host network namespace and admin-down. Thus the cell cannot send an
         // unfiltered packet. A failure here is fatal for the cell, because
         // an unbound interface can forge the address of a sibling.
-        {
-            let primary = primary.to_string();
-            let delegated = allocation.delegated;
-            self.nft(move |nat| nat.bind_cell_source(&primary, delegated))
-                .await?;
-        }
+        self.bind_source(primary, allocation.delegated).await?;
         if let Some(state) = self.cell_interfaces().get_mut(cell_name) {
             state.source_bound = true;
         }
@@ -211,10 +206,7 @@ impl Network {
         // Remove the source binding, so that a leftover element cannot
         // accept a recycled interface name.
         if state.source_bound {
-            let primary = primary.clone();
-            let delegated = state.delegated;
-            self.nft(move |nat| nat.unbind_cell_source(&primary, delegated))
-                .await?;
+            self.unbind_source(primary, state.delegated).await?;
         }
         let _ = self.cell_interfaces().remove(cell_name);
         info!(

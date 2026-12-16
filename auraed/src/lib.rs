@@ -292,7 +292,8 @@ pub async fn run(
             None
         };
 
-        let cell_service = CellService::new(observe_service.clone(), network);
+        let cell_service =
+            CellService::new(observe_service.clone(), network.clone());
         let cell_service_server = CellServiceServer::new(cell_service.clone());
         health_reporter.set_serving::<CellServiceServer<CellService>>().await;
 
@@ -317,7 +318,7 @@ pub async fn run(
             .set_serving::<RuntimeServiceServer<RuntimeService>>()
             .await;
 
-        let vm_service = VmService::new();
+        let vm_service = VmService::new(network);
         let vm_service_server = VmServiceServer::new(vm_service.clone());
         health_reporter.set_serving::<VmServiceServer<VmService>>().await;
 

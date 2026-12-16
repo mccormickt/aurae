@@ -12,33 +12,71 @@
  * Copyright 2022 - 2024, the aurae contributors                              *
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
 
 use anyhow::anyhow;
+use ipnet::Ipv6Net;
 use net_util::MacAddr;
-use tracing::error;
-use vmm_sys_util::{rand, signal::block_signal};
+use tracing::{error, warn};
+use vmm_sys_util::signal::block_signal;
+
+use crate::init::network::Network;
+use crate::init::network::ipam::{Allocation, vm_key};
 
 use super::virtual_machine::{NetSpec, VirtualMachine, VmID, VmSpec};
 
 type Cache = HashMap<VmID, VirtualMachine>;
 
+/// The host-side endpoint of the routed TAP of a VM, from its [`NetSpec`].
+struct TapEndpoint {
+    tap: String,
+    host_ip: Ipv6Addr,
+    delegated: Ipv6Net,
+}
+
+/// Build the two `aurae.*=` kernel cmdline args a guest's pid1 needs to
+/// self-configure its NIC: the delegated IPv6 prefix and the host-side
+/// IPv6 gateway. pid1's parser is order-independent, but keep the order
+/// stable (prefix, gateway) for predictable test assertions.
+fn aurae_kernel_args(allocation: &Allocation) -> [String; 2] {
+    [
+        format!("aurae.prefix_v6={}", allocation.delegated),
+        format!("aurae.gw_v6={}", allocation.host_ip),
+    ]
+}
+
+fn tap_endpoint(
+    vm: &VirtualMachine,
+) -> Result<Option<TapEndpoint>, anyhow::Error> {
+    let Some(net) = vm.vm.net.first() else { return Ok(None) };
+    let Some(tap) = net.tap.clone() else { return Ok(None) };
+    let delegated = Ipv6Net::new(net.guest_ip_v6, net.prefix_len_v6)
+        .map_err(|e| anyhow!("Invalid delegated prefix on NetSpec: {e}"))?;
+    Ok(Some(TapEndpoint { tap, host_ip: net.host_ip_v6, delegated }))
+}
+
 /// The in-memory cache of virtual machines ([VirtualMachine]) created with Aurae.
 #[derive(Debug)]
 pub struct VirtualMachines {
     cache: Cache,
+    /// Shared host networking (which owns the IPAM allocator). `None`
+    /// outside the Daemon context and on hosts where networking setup
+    /// failed; `create()` returns an error in that case.
+    network: Option<Network>,
 }
 
 impl Default for VirtualMachines {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl VirtualMachines {
     /// Create a new instance of the virtual machines cache.
-    pub fn new() -> Self {
-        // Mask the signals handled by the Cloud Hyupervisor VMM so they only run on the dedicated signal handling thread
+    pub fn new(network: Option<Network>) -> Self {
+        // Mask the signals handled by the Cloud Hypervisor VMM so they only
+        // run on the dedicated signal handling thread.
         for sig in &vmm::vm::Vm::HANDLED_SIGNALS {
             if let Err(e) = block_signal(*sig) {
                 error!("Error blocking signals: {e}");
@@ -51,15 +89,7 @@ impl VirtualMachines {
             }
         }
 
-        Self { cache: Cache::new() }
-    }
-
-    /// Allocate an IP address for a new virtual machine
-    ///
-    /// Use the hard-coded Cloud Hypervisor default address as starting IP
-    /// https://github.com/cloud-hypervisor/cloud-hypervisor/blob/165c2c476f752909aba41d4e319f12ade20b72d3/vmm/src/vm_config.rs#L313-L319
-    fn allocate_ip(&self) -> Ipv4Addr {
-        Ipv4Addr::new(192, 168, 249, self.cache.len() as u8 + 1)
+        Self { cache: Cache::new(), network }
     }
 
     /// Create a new virtual machine
@@ -76,63 +106,164 @@ impl VirtualMachines {
             ));
         }
 
-        // Populate the default network configuration if it's empty
-        if spec.net.is_empty() {
-            spec.net.push(NetSpec {
-                tap: Some(format!(
-                    "auraed-{}",
-                    rand::rand_alphanumerics(6).into_string().map_err(
-                        |_| anyhow!("Error generating TAP device name")
-                    )?,
-                )),
-                ip: self.allocate_ip(),
-                mask: Ipv4Addr::new(255, 255, 255, 0),
-                mac: MacAddr::local_random(),
-                host_mac: None,
-            });
-        }
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| anyhow!("VM networking unavailable"))?;
 
-        let vm = VirtualMachine::new(id.clone(), spec)?;
+        let allocation = network
+            .ipam()
+            .allocate(&vm_key(&id))
+            .map_err(|e| anyhow!("Failed to allocate IP address: {e}"))?;
+
+        // Reserve a unique TAP name. Cloud Hypervisor creates it on
+        // VM start; we just hand it the name.
+        let tap_name = network.reserve_tap_name();
+
+        spec.net = vec![NetSpec {
+            tap: Some(tap_name),
+            mac: MacAddr::local_random(),
+            host_mac: None,
+            host_ip_v6: allocation.host_ip,
+            guest_ip_v6: allocation.guest_ip,
+            prefix_len_v6: allocation.delegated.prefix_len(),
+        }];
+
+        spec.kernel_args.extend(aurae_kernel_args(&allocation));
+
+        let vm = match VirtualMachine::new(id.clone(), spec) {
+            Ok(vm) => vm,
+            Err(e) => {
+                if let Err(release_err) = network.ipam().release(&vm_key(&id)) {
+                    warn!(
+                        "Failed to release IPAM allocation for VM {id} after \
+                         create failure: {release_err}"
+                    );
+                }
+                return Err(e);
+            }
+        };
         let _ = self.cache.insert(id, vm.clone()).is_none();
         Ok(vm)
     }
 
     /// Stop a virtual machine by its ID
-    pub fn stop(&mut self, id: &VmID) -> Result<(), anyhow::Error> {
+    pub async fn stop(&mut self, id: &VmID) -> Result<(), anyhow::Error> {
         if let Some(vm) = self.cache.get_mut(id) {
-            vm.stop()?;
+            if !vm.is_stopped() {
+                vm.stop()?;
+            }
+            if let Some(endpoint) = tap_endpoint(vm)? {
+                self.network
+                    .as_ref()
+                    .expect("VM network")
+                    .destroy_tap_endpoint(&endpoint.tap)
+                    .await?;
+            }
             Ok(())
         } else {
             Err(anyhow!("Virtual machine with ID '{:?}' not found", id))
         }
     }
 
-    /// Start a virtual machine by its ID, returning the addres of its TAP device
-    pub fn start(&mut self, id: &VmID) -> Result<String, anyhow::Error> {
-        if let Some(vm) = self.cache.get_mut(id) {
-            vm.start()?;
-            match vm.tap() {
-                Some(tap) => Ok(tap.to_string()),
-                None => Ok("".into()),
-            }
-        } else {
-            Err(anyhow!("Virtual machine with ID '{:?}' not found", id))
+    /// Boot a virtual machine, configure the host side of its TAP, and
+    /// return the address of its guest auraed. If the TAP configuration
+    /// fails, the VM is deleted again. The caller must hold the lock on
+    /// this cache for the whole call. Otherwise a concurrent `delete` can
+    /// recycle the address of this VM before its TAP is configured.
+    pub async fn start(&mut self, id: &VmID) -> Result<String, anyhow::Error> {
+        let Some(vm) = self.cache.get_mut(id) else {
+            return Err(anyhow!(
+                "Virtual machine with ID '{:?}' not found",
+                id
+            ));
+        };
+        let endpoint = tap_endpoint(vm)?;
+        // Finish a failed Stop before booting another TAP with the same name.
+        if vm.is_stopped()
+            && let Some(endpoint) = &endpoint
+        {
+            self.network
+                .as_ref()
+                .expect("VM network")
+                .destroy_tap_endpoint(&endpoint.tap)
+                .await?;
         }
+        vm.start()?;
+        let address = vm.auraed_address().map(|a| a.to_string());
+
+        if let Some((network, endpoint)) = self.network.as_ref().zip(endpoint)
+            && let Err(e) = network
+                .configure_tap_endpoint(
+                    &endpoint.tap,
+                    endpoint.host_ip,
+                    endpoint.delegated,
+                )
+                .await
+        {
+            error!(
+                "Failed to configure TAP endpoint for VM {id}: {e}. \
+                 Tearing down."
+            );
+            return Err(match self.delete(id).await {
+                Ok(()) => anyhow!("Failed to configure TAP endpoint: {e}"),
+                Err(cleanup) => anyhow!(
+                    "Failed to configure TAP endpoint: {e}; rollback also \
+                     failed and VM state was retained for retry: {cleanup}"
+                ),
+            });
+        }
+
+        Ok(address.unwrap_or_default())
     }
 
     /// Delete a virtual machine by its ID
-    pub fn delete(&mut self, id: &VmID) -> Result<(), anyhow::Error> {
-        if let Some(vm) = self.cache.get_mut(id) {
-            vm.delete()?;
-            let _ = self.cache.remove(id);
-            Ok(())
-        } else {
-            Err(anyhow!("Virtual machine with ID '{:?}' not found", id))
+    pub async fn delete(&mut self, id: &VmID) -> Result<(), anyhow::Error> {
+        let Some(vm) = self.cache.get_mut(id) else {
+            return Err(anyhow!("Virtual machine with ID '{id}' not found"));
+        };
+        let network = self.network.as_ref().expect("VM network");
+        vm.delete()?;
+        if let Some(endpoint) = tap_endpoint(vm)? {
+            network.destroy_tap_endpoint(&endpoint.tap).await?;
         }
+        let _ = network.ipam().release(&vm_key(id))?;
+        let _ = self.cache.remove(id);
+        Ok(())
     }
 
     /// List all virtual machines
     pub fn list(&self) -> Vec<VirtualMachine> {
         self.cache.values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    /// `aurae_kernel_args` emits exactly the two `aurae.*=` args the
+    /// guest's pid1 expects, in a stable order.
+    #[test]
+    fn aurae_kernel_args_emits_expected_two_args() {
+        let allocation = Allocation {
+            host_ip: Ipv6Addr::new(0xfd00, 0xae, 0, 0, 0, 0, 0, 0),
+            delegated: Ipv6Net::new(
+                Ipv6Addr::new(0xfd00, 0xae, 0, 0, 0, 0, 0, 1),
+                128,
+            )
+            .unwrap(),
+            guest_ip: Ipv6Addr::new(0xfd00, 0xae, 0, 0, 0, 0, 0, 1),
+        };
+
+        let args = aurae_kernel_args(&allocation);
+        assert_eq!(
+            args,
+            [
+                "aurae.prefix_v6=fd00:ae::1/128".to_string(),
+                "aurae.gw_v6=fd00:ae::".to_string(),
+            ]
+        );
     }
 }
