@@ -23,28 +23,31 @@ use nix::{
     libc::{self, SIGCHLD},
     sys::{
         signal::{Signal, Signal::SIGKILL, Signal::SIGTERM},
-        wait::{WaitStatus, waitpid},
+        wait::{Id, WaitPidFlag, WaitStatus, waitid},
     },
     unistd::{Pid, pipe2, write},
 };
 use oci_spec::runtime::LinuxNamespaceType;
 use std::ffi::CString;
+use std::io;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::time::Duration;
-use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tracing::{error, info, trace, warn};
+use tracing::{info, trace, warn};
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Per signal during async shutdown, shared by the whole subtree during Drop.
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct NestedAuraed {
     pid: Pid,
     pidfd: OwnedFd,
+    /// A cgroup deletion retry must not signal the process again.
+    reaped: bool,
     pub client_socket: AuraeSocket,
 }
 
@@ -195,49 +198,49 @@ impl NestedAuraed {
                     }
                 }
 
+                let mut child =
+                    Self { pid, pidfd, reaped: false, client_socket };
                 if read_total == buf.len() {
                     let child_errno = i32::from_ne_bytes(buf);
-                    let _ = waitpid(pid, None);
+                    // CLONE_VFORK resumes the parent after the child calls _exit.
+                    let _ = child
+                        .reap_blocking_until(Instant::now() + REAP_TIMEOUT);
                     return Err(io::Error::from_raw_os_error(child_errno));
                 }
 
                 info!("Nested auraed running with host pid {}", pid);
-                Ok(Self { pid, pidfd, client_socket })
+                Ok(child)
             }
         }
     }
 
-    /// Sends a graceful shutdown signal to the nested process without blocking
-    /// the Tokio worker, escalating to `SIGKILL` after the grace period.
-    pub async fn shutdown(&mut self) -> io::Result<ExitStatus> {
-        self.do_kill(SIGTERM)?;
-
-        // Wait asynchronously for pidfd readability (process exit) up to the
-        // grace period. PID 1 in a new PID namespace ignores SIGTERM until it
-        // installs a signal handler, so escalate to SIGKILL on timeout.
-        let async_fd =
-            AsyncFd::with_interest(self.pidfd.as_raw_fd(), Interest::READABLE)?;
-        if tokio::time::timeout(SHUTDOWN_GRACE, async_fd.readable())
-            .await
-            .is_err()
-        {
-            warn!(
-                "Nested auraed pid {} did not exit after SIGTERM; escalating to SIGKILL",
-                self.pid
-            );
-            self.do_kill(SIGKILL)?;
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        if self.reaped {
+            return Ok(());
         }
-
-        self.wait()
+        self.send_signal(SIGTERM)?;
+        if self.wait_bounded(REAP_TIMEOUT).await? {
+            return Ok(());
+        }
+        warn!(
+            "Nested auraed pid {} did not exit after SIGTERM; escalating to SIGKILL",
+            self.pid
+        );
+        self.signal_kill()?;
+        if !self.wait_bounded(REAP_TIMEOUT).await? {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 
-    /// Sends a [SIGKILL] signal to the nested process.
-    pub fn kill(&mut self) -> io::Result<ExitStatus> {
-        self.do_kill(SIGKILL)?;
-        self.wait()
+    pub fn signal_kill(&self) -> io::Result<()> {
+        if self.reaped {
+            return Ok(());
+        }
+        self.send_signal(SIGKILL)
     }
 
-    fn do_kill(&mut self, signal: Signal) -> io::Result<()> {
+    fn send_signal(&self, signal: Signal) -> io::Result<()> {
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -257,69 +260,151 @@ impl NestedAuraed {
         Ok(())
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        let pid = self.pid;
-
-        let status = loop {
-            match waitpid(pid, None) {
-                Ok(status) => break status,
+    /// Only a terminal status or an external reap completes teardown.
+    fn try_reap(&mut self) -> io::Result<bool> {
+        while !self.reaped {
+            match waitid(
+                Id::PIDFd(self.pidfd.as_fd()),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG,
+            ) {
+                Ok(WaitStatus::StillAlive) => return Ok(false),
+                Ok(
+                    status
+                    @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..)),
+                ) => {
+                    trace!(?status, "Reaped nested auraed");
+                    self.reaped = true;
+                }
+                Ok(status) => {
+                    return Err(io::Error::other(format!(
+                        "Unexpected wait status: {status:?}"
+                    )));
+                }
                 Err(Errno::EINTR) => continue,
-                Err(Errno::ECHILD) => return Ok(ExitStatus::from_raw(0)),
+                Err(Errno::ECHILD) => self.reaped = true,
                 Err(e) => return Err(e.into()),
             }
-        };
+        }
+        Ok(true)
+    }
 
-        let exit_status = match status {
-            WaitStatus::Exited(_, code) => {
-                trace!("Pid {pid} exited with code {code}");
-                ExitStatus::from_raw(code << 8)
+    async fn wait_bounded(&mut self, timeout: Duration) -> io::Result<bool> {
+        if self.try_reap()? {
+            return Ok(true);
+        }
+        let fd =
+            AsyncFd::with_interest(self.pidfd.as_raw_fd(), Interest::READABLE)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let Ok(ready) =
+                tokio::time::timeout_at(deadline, fd.readable()).await
+            else {
+                return self.try_reap();
+            };
+            let mut guard = ready?;
+            if self.try_reap()? {
+                return Ok(true);
             }
-            WaitStatus::Signaled(_, sig, core_dumped) => {
-                if core_dumped {
-                    error!("Pid {pid} killed by signal {sig} (core dumped)");
-                } else {
-                    trace!("Pid {pid} killed by signal {sig}");
-                }
-                ExitStatus::from_raw(sig as i32)
-            }
-            WaitStatus::Stopped(_, sig) => {
-                error!("Pid {pid} unexpectedly stopped by signal {sig}");
-                return Err(io::Error::other(format!(
-                    "process {pid} stopped by signal {sig}"
-                )));
-            }
-            WaitStatus::Continued(_) => {
-                error!("Pid {pid} unexpectedly continued");
-                return Err(io::Error::other(format!(
-                    "process {pid} continued unexpectedly"
-                )));
-            }
-            WaitStatus::PtraceEvent(_, sig, event) => {
-                error!(
-                    "Pid {pid} unexpected ptrace event {event} (signal {sig})"
-                );
-                return Err(io::Error::other(format!(
-                    "unexpected ptrace event for process {pid}"
-                )));
-            }
-            WaitStatus::PtraceSyscall(_) => {
-                error!("Pid {pid} unexpected ptrace syscall-stop");
-                return Err(io::Error::other(format!(
-                    "unexpected ptrace syscall-stop for process {pid}"
-                )));
-            }
-            WaitStatus::StillAlive => {
-                error!("Pid {pid} still alive after waitpid");
-                return Err(io::Error::other(format!(
-                    "process {pid} still alive after waitpid"
-                )));
-            }
-        };
+            guard.clear_ready();
+        }
+    }
 
-        Ok(exit_status)
+    pub fn reap_blocking_until(&mut self, deadline: Instant) -> io::Result<()> {
+        while !self.try_reap()? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+        Ok(())
     }
 
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    fn nested_for(child: &Child) -> NestedAuraed {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+        assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
+        NestedAuraed {
+            pid: Pid::from_raw(child.id() as i32),
+            // SAFETY: pidfd_open returned a new descriptor owned by this test.
+            pidfd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            reaped: false,
+            client_socket: AuraeSocket::Path("/dev/null".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_escalates_when_sigterm_is_ignored() -> io::Result<()> {
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut ready = String::new();
+        let _ = BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut ready)?;
+        assert_eq!(ready, "ready\n");
+        let mut nested = nested_for(&child);
+        let start = Instant::now();
+        nested.shutdown().await?;
+        assert!(start.elapsed() >= REAP_TIMEOUT);
+        assert!(start.elapsed() < REAP_TIMEOUT * 2);
+        assert_eq!(
+            child.try_wait().expect_err("child reaped").raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_waits_allow_a_forced_retry() -> io::Result<()> {
+        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let mut nested = nested_for(&child);
+        assert!(!nested.wait_bounded(Duration::ZERO).await?);
+        assert_eq!(
+            nested
+                .reap_blocking_until(Instant::now())
+                .expect_err("expired deadline")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        nested.signal_kill()?;
+        nested.reap_blocking_until(Instant::now() + REAP_TIMEOUT)?;
+        assert_eq!(
+            child.try_wait().expect_err("child reaped").raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        // No further syscall may depend on the descriptor after a successful reap.
+        nested.pidfd = std::fs::File::open("/dev/null")?.into();
+        nested.shutdown().await?;
+        nested.signal_kill()?;
+        nested.reap_blocking_until(Instant::now())
+    }
+
+    #[tokio::test]
+    async fn external_reap_does_not_target_a_reused_pid() -> io::Result<()> {
+        let mut child = Command::new("false").spawn()?;
+        let mut nested = nested_for(&child);
+        assert!(!child.wait()?.success());
+
+        let mut other = Command::new("sleep").arg("30").spawn()?;
+        nested.pid = Pid::from_raw(other.id() as i32);
+        let result = nested.shutdown().await;
+        let status = other.try_wait();
+        let _ = other.kill();
+        let _ = other.wait();
+        result?;
+        assert!(status?.is_none());
+        Ok(())
     }
 }

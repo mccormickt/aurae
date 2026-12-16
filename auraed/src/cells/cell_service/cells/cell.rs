@@ -19,6 +19,7 @@ use super::{
 };
 use client::AuraeSocket;
 use std::io;
+use std::time::Instant;
 use tracing::info;
 
 // TODO https://github.com/aurae-runtime/aurae/issues/199 &&
@@ -54,13 +55,12 @@ impl Cell {
     fn teardown_process_and_cgroup(
         cell_name: &CellName,
         cgroup: &Cgroup,
-        signal: impl FnOnce() -> io::Result<std::process::ExitStatus>,
+        signal: impl FnOnce() -> io::Result<()>,
     ) -> Result<()> {
-        let _exit_status =
-            signal().map_err(|e| CellsError::FailedToKillCellChildren {
-                cell_name: cell_name.clone(),
-                source: e,
-            })?;
+        signal().map_err(|e| CellsError::FailedToKillCellChildren {
+            cell_name: cell_name.clone(),
+            source: e,
+        })?;
 
         cgroup.delete().map_err(|e| CellsError::FailedToFreeCell {
             cell_name: cell_name.clone(),
@@ -141,7 +141,7 @@ impl Cell {
             &mut self.state
         {
             children.broadcast_free().await;
-            let _exit_status = nested_auraed.shutdown().await.map_err(|e| {
+            nested_auraed.shutdown().await.map_err(|e| {
                 CellsError::FailedToKillCellChildren {
                     cell_name: self.cell_name.clone(),
                     source: e,
@@ -169,7 +169,10 @@ impl Cell {
         {
             children.broadcast_kill();
             Self::teardown_process_and_cgroup(&self.cell_name, cgroup, || {
-                nested_auraed.kill()
+                nested_auraed.signal_kill()?;
+                nested_auraed.reap_blocking_until(
+                    Instant::now() + super::nested_auraed::REAP_TIMEOUT,
+                )
             })?;
         }
 
@@ -274,6 +277,43 @@ mod tests {
     use super::*;
     use crate::{AURAED_RUNTIME, AuraedRuntime};
     use test_helpers::*;
+
+    #[tokio::test]
+    async fn failed_exec_reaps_child_without_procfs() {
+        use nix::mount::{MntFlags, MsFlags, mount, umount2};
+        use nix::sched::{CloneFlags, unshare};
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+
+        skip_if_not_root!("failed_exec_reaps_child_without_procfs");
+        skip_if_seccomp!("failed_exec_reaps_child_without_procfs");
+        let _ = AURAED_RUNTIME.set(AuraedRuntime::default());
+
+        // Isolate this thread's mounts and working directory. The test runtime
+        // resolves the relative executable name `auraed` in an empty directory.
+        unshare(CloneFlags::CLONE_NEWNS).expect("private mount namespace");
+        mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .expect("private mounts");
+        umount2("/proc", MntFlags::MNT_DETACH).expect("hide procfs");
+        let dir = tempfile::tempdir().expect("empty directory");
+        std::env::set_current_dir(dir.path()).expect("change directory");
+
+        let name = CellName::random_for_tests();
+        let mut cell = Cell::new(name.clone(), CellSpec::new_for_tests());
+        assert!(matches!(cell.allocate().await,
+            Err(CellsError::FailedToAllocateCell { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound));
+        let flags = WaitPidFlag::WEXITED
+            | WaitPidFlag::WNOHANG
+            | WaitPidFlag::__WNOTHREAD;
+        assert_eq!(waitid(Id::All, flags), Err(nix::errno::Errno::ECHILD));
+        assert!(!Cgroup::exists(&name));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_cant_unfree() {
