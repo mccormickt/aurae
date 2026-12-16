@@ -455,10 +455,32 @@ impl ImageStore {
     ///
     /// Returns `Ok(true)` if an entry matched and was removed, or `Ok(false)` if not found.
     pub async fn remove_image(&self, image_ref: &str) -> StoreResult<bool> {
+        self.remove(image_ref, false).await
+    }
+
+    /// Resolve the reference and delete all aliases in one index transaction.
+    pub(crate) async fn remove_all_aliases(
+        &self,
+        image_ref: &str,
+    ) -> StoreResult<bool> {
+        self.remove(image_ref, true).await
+    }
+
+    async fn remove(
+        &self,
+        image_ref: &str,
+        all_aliases: bool,
+    ) -> StoreResult<bool> {
         let _gc_guard = self.gc_lock.write().await;
         let outcome = {
             let mut index = self.index.write().await;
-            let outcome = index.remove_by_ref(image_ref);
+            let id = if all_aliases {
+                index.find_by_ref(image_ref).map(|record| record.id.clone())
+            } else {
+                None
+            };
+            let outcome =
+                index.remove_by_ref(id.as_deref().unwrap_or(image_ref));
             if !outcome.removed {
                 return Ok(false);
             }
