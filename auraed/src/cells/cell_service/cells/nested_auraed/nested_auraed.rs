@@ -16,6 +16,7 @@
 use super::super::ShutdownMode;
 use super::isolation_controls::{Isolation, IsolationControls};
 use crate::AURAED_RUNTIME;
+use crate::init::network::endpoint::NetworkConfig;
 use client::AuraeSocket;
 use clone3::Flags;
 use nix::{
@@ -57,6 +58,7 @@ impl NestedAuraed {
         name: String,
         iso_ctl: IsolationControls,
         cgroup_fd: &OwnedFd,
+        net_config: Option<NetworkConfig>,
     ) -> io::Result<Self> {
         let auraed_runtime = AURAED_RUNTIME.get().expect("runtime");
 
@@ -74,7 +76,7 @@ impl NestedAuraed {
         // CLONE_VFORK child performs no heap allocations.
         let program = CString::new(auraed_path.as_os_str().as_bytes())
             .map_err(io::Error::other)?;
-        let args = [
+        let mut args = vec![
             program.clone(),
             CString::new("--socket").expect("valid cstr"),
             CString::new(socket_path).map_err(io::Error::other)?,
@@ -95,6 +97,15 @@ impl NestedAuraed {
             CString::new(auraed_runtime.library_dir.as_os_str().as_bytes())
                 .map_err(io::Error::other)?,
         ];
+        // Send the network configuration of the cell to the child auraed
+        // in CLI flags. `CellSystemRuntime` in the child parses them at
+        // its start and configures `eth0` in the network namespace of the cell.
+        if let Some(net_config) = net_config.as_ref() {
+            for (flag, value) in net_config.as_cli_args() {
+                args.push(CString::new(flag).map_err(io::Error::other)?);
+                args.push(CString::new(value).map_err(io::Error::other)?);
+            }
+        }
         let mut argv_ptrs: Vec<*const libc::c_char> =
             args.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());

@@ -33,7 +33,9 @@ use tracing::{error, info, trace};
 const POWER_BUTTON_DEVICE: &str = "/dev/input/event0";
 const DEFAULT_NETWORK_SOCKET_ADDR: &str = "[::]:8080";
 
-pub(crate) struct Pid1SystemRuntime;
+pub(crate) struct Pid1SystemRuntime {
+    pub net_config: Option<network::endpoint::NetworkConfig>,
+}
 
 impl Pid1SystemRuntime {
     fn spawn_system_runtime_threads(&self) {
@@ -139,21 +141,17 @@ impl SystemRuntime for Pid1SystemRuntime {
 
         trace!("Configure network");
 
-        const DEFAULT_NET_DEV: &str = "eth0";
-        const DEFAULT_NET_DEV_IPV6: &str = "fe80::2";
-        const DEFAULT_NET_DEV_IPV6_GATEWAY: &str = "fe80::1";
-        const DEFAULT_NET_DEV_IPV6_SUBNET: &str = "/64";
-
-        let network = network::Network::connect()?;
-        network
-            .init(&network::Config {
-                device: DEFAULT_NET_DEV.to_owned(),
-                address: DEFAULT_NET_DEV_IPV6.to_owned(),
-                gateway: DEFAULT_NET_DEV_IPV6_GATEWAY.to_owned(),
-                subnet: DEFAULT_NET_DEV_IPV6_SUBNET.to_owned(),
-            })
-            .await?;
-        network.show_network_info().await;
+        let config = self.net_config.clone().unwrap_or_else(|| {
+            network::endpoint::NetworkConfig {
+                host_v6: "fe80::1".parse().expect("gateway"),
+                guest_v6: "fe80::2".parse().expect("guest"),
+                delegated_prefix_len_v6: 64,
+                interface_name: "eth0".into(),
+            }
+        });
+        let network =
+            network::Network::connect(network::ipam::IpamConfig::default())?;
+        network.init_endpoint(&config).await?;
 
         // TODO: do we need to create an interface and address for socket_address?
 

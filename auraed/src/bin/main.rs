@@ -37,11 +37,18 @@
 // Keep the entrypoint warnings clean even when clippy isn't run separately.
 #![warn(clippy::all, clippy::pedantic, clippy::unwrap_used)]
 
-use auraed::{AuraedRuntime, prep_oci_spec_for_spawn, run};
+use auraed::{
+    AuraedRuntime, IpamConfig, NetworkConfig, prep_oci_spec_for_spawn, run,
+};
 use clap::{Parser, Subcommand};
+use ipnet::Ipv6Net;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing::{error, info};
+
+const DEFAULT_INTERFACE_NAME: &str = "eth0";
+const DEFAULT_DELEGATED_PREFIX_V6: u8 = 128;
 
 /// Command line options for auraed.
 ///
@@ -98,6 +105,39 @@ struct AuraedOptions {
     /// Run auraed as a nested instance of itself in an Aurae cell.
     #[clap(long)]
     nested: bool,
+    /// Enable host-side cell networking. This opt-in changes host routing,
+    /// nftables, and IPv6 forwarding state while auraed is running.
+    #[clap(long)]
+    cell_networking: bool,
+    /// IPv6 pool delegated to cells. Requires `--cell-networking`.
+    #[clap(long, value_parser, requires = "cell_networking")]
+    cell_network_pool_v6: Option<Ipv6Net>,
+    /// Prefix length of each block delegated to a cell. The default /112
+    /// leaves 16 bits for VMs nested in that cell.
+    #[clap(long, value_parser, requires = "cell_networking")]
+    cell_network_prefix_v6: Option<u8>,
+    /// The IPv6 gateway address of the auraed endpoint. The parent auraed
+    /// sets it for a nested auraed in an isolated cell network namespace. The VM boot
+    /// path also sets it. The daemon binds the related
+    /// `--net-guest-ip-v6` on `eth0` and adds a default route through this
+    /// address. The flag is necessary if another `--net-*` flag is set.
+    #[clap(long, value_parser)]
+    net_host_ip_v6: Option<Ipv6Addr>,
+    /// The IPv6 address on `eth0` in the network namespace of the daemon. The flag is
+    /// necessary if another `--net-*` flag is set.
+    #[clap(long, value_parser)]
+    net_guest_ip_v6: Option<Ipv6Addr>,
+    /// The prefix length of the block delegated to this endpoint. The
+    /// endpoint itself always binds `--net-guest-ip-v6` at /128.
+    #[clap(long, value_parser)]
+    net_delegated_prefix_v6: Option<u8>,
+    /// The interface name that the daemon waits for at its start. The
+    /// daemon then renames the interface to `eth0`. The parent gives a
+    /// cell a unique peer name, for example `nk-a1b2c3d4-p`. A VM usually
+    /// has `eth0` already. The default is `eth0`, and the daemon then does
+    /// no rename.
+    #[clap(long, value_parser)]
+    net_interface_name: Option<String>,
     // Subcommands for the project
     #[clap(subcommand)]
     subcmd: Option<SubCommands>,
@@ -147,8 +187,46 @@ async fn handle_default(
         library_dir,
         verbose,
         nested,
+        cell_networking,
+        cell_network_pool_v6,
+        cell_network_prefix_v6,
+        net_host_ip_v6,
+        net_guest_ip_v6,
+        net_delegated_prefix_v6,
+        net_interface_name,
         subcmd: _,
     } = options;
+
+    // A networked endpoint needs both `host_v6` and `guest_v6`. The
+    // `prefix_v6` and `interface_name` values are optional and have
+    // defaults. The function ignores them if the two addresses are
+    // absent.
+    let net_config = match (net_host_ip_v6, net_guest_ip_v6) {
+        (Some(host_v6), Some(guest_v6)) => Some(NetworkConfig {
+            host_v6,
+            guest_v6,
+            delegated_prefix_len_v6: net_delegated_prefix_v6
+                .unwrap_or(DEFAULT_DELEGATED_PREFIX_V6),
+            interface_name: net_interface_name
+                .unwrap_or_else(|| DEFAULT_INTERFACE_NAME.to_string()),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err("partial network config: --net-host-ip-v6 and \
+                        --net-guest-ip-v6 must be set together"
+                .into());
+        }
+    };
+
+    let host_ipam_config = if cell_networking {
+        let defaults = IpamConfig::default();
+        Some(IpamConfig::new(
+            cell_network_pool_v6.unwrap_or(defaults.pool_v6),
+            cell_network_prefix_v6.unwrap_or(defaults.device_prefix_v6),
+        )?)
+    } else {
+        None
+    };
 
     // Destructure the default runtime into individual variables
     let AuraedRuntime {
@@ -171,7 +249,7 @@ async fn handle_default(
     };
 
     // Run the auraed daemon with the configured runtime
-    run(runtime, socket, verbose, nested).await?;
+    run(runtime, socket, verbose, nested, net_config, host_ipam_config).await?;
     Ok(())
 }
 

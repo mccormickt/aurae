@@ -68,10 +68,12 @@ use crate::ebpf::{
     BpfContext, SchedProcessForkTracepointProgram,
     SignalSignalGenerateTracepointProgram, TaskstatsExitKProbeProgram,
 };
+pub use crate::init::network::endpoint::NetworkConfig;
+pub use crate::init::network::ipam::IpamConfig;
 use crate::{
     cells::CellService, cri::oci::AuraeOCIBuilder,
     cri::runtime_service::RuntimeService, discovery::DiscoveryService,
-    init::Context as AuraeContext, init::SocketStream,
+    init::Context as AuraeContext, init::SocketStream, init::network::Network,
     logging::log_channel::LogChannel, observe::ObserveService,
     spawn::spawn_auraed_oci_to,
 };
@@ -161,17 +163,24 @@ impl Default for AuraedRuntime {
 }
 
 /// Starts the runtime loop for the daemon.
+///
+/// `net_config` configures the endpoint of a daemon that runs in its own
+/// network namespace. `host_ipam_config` enables host networking for
+/// isolated cells.
 pub async fn run(
     runtime: AuraedRuntime,
     socket: Option<String>,
     verbose: bool,
     nested: bool,
+    net_config: Option<NetworkConfig>,
+    host_ipam_config: Option<IpamConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     async fn inner<T, IO, IE>(
         runtime: &AuraedRuntime,
         context: AuraeContext,
         socket_stream: T,
         log_channel: LogChannel,
+        host_ipam_config: Option<IpamConfig>,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
         T: tokio_stream::Stream<Item = Result<IO, IE>> + Send + 'static,
@@ -250,7 +259,40 @@ pub async fn run(
         let observe_service_server =
             ObserveServiceServer::new(observe_service.clone());
 
-        let cell_service = CellService::new(observe_service.clone());
+        // The daemon owns the `Network` of the host while `inner` runs.
+        // The `Network` contains the IPAM allocator. Outside the daemon
+        // context there is no cell networking. The value stays
+        // `None`. `CellService` then refuses an allocation with
+        // `isolate_network` set.
+        let network: Option<Network> = if context == AuraeContext::Daemon {
+            match host_ipam_config {
+                Some(config) => match Network::connect(config) {
+                    Ok(net) => match net.init_host_network().await {
+                        Ok(()) => Some(net),
+                        Err(e) => {
+                            error!(
+                                "Cell networking unavailable: {e}. Cells with \
+                             isolate_network=true cannot be allocated."
+                            );
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        error!(
+                            "Failed to connect to netlink for cell networking: \
+                         {e}. Cells with isolate_network=true cannot start \
+                         without it."
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let cell_service = CellService::new(observe_service.clone(), network);
         let cell_service_server = CellServiceServer::new(cell_service.clone());
         health_reporter.set_serving::<CellServiceServer<CellService>>().await;
 
@@ -341,13 +383,14 @@ pub async fn run(
     let log_channel = LogChannel::new(String::from("auraed"));
 
     let (context, stream) =
-        init::init(verbose, nested, socket, log_channel.clone()).await;
+        init::init(verbose, nested, socket, log_channel.clone(), net_config)
+            .await;
     match stream {
         SocketStream::Tcp(stream) => {
-            inner(runtime, context, stream, log_channel).await
+            inner(runtime, context, stream, log_channel, host_ipam_config).await
         }
         SocketStream::Unix(stream) => {
-            inner(runtime, context, stream, log_channel).await
+            inner(runtime, context, stream, log_channel, host_ipam_config).await
         }
     }
 }

@@ -23,6 +23,7 @@ use super::{
         ValidatedCellServiceStartRequest, ValidatedCellServiceStopRequest,
     },
 };
+use crate::init::network::Network;
 use crate::{cells::cell_service::cells::CellsError, observe::ObserveService};
 use ::validation::ValidatedType;
 use backoff::backoff::Backoff;
@@ -115,9 +116,15 @@ impl CellService {
     ///
     /// # Arguments
     /// * `observe_service` - An instance of ObserveService to manage log channels.
-    pub fn new(observe_service: ObserveService) -> Self {
+    /// * `network` - The `Network` handle of the host. It is `None` if
+    ///   cell networking is not available, which is true outside the
+    ///   daemon context.
+    pub fn new(
+        observe_service: ObserveService,
+        network: Option<Network>,
+    ) -> Self {
         CellService {
-            cells: Default::default(),
+            cells: Arc::new(Mutex::new(Cells::new_root(network))),
             executables: Default::default(),
             observe_service,
         }
@@ -142,14 +149,27 @@ impl CellService {
         let cell_name = cell.name.clone();
         let cell_spec = cell.into();
 
-        let mut cells = self.cells.lock().await;
+        // Allocation owns host resources and must outlive the request future.
+        // Dropping a tonic request detaches this task rather than cancelling
+        // it between acquiring IPAM/process/cgroup/interface resources and
+        // committing the final cell state.
+        let cells = Arc::clone(&self.cells);
+        let allocation = tokio::spawn(async move {
+            let mut cells = cells.lock().await;
+            let cell = cells.allocate(cell_name, cell_spec).await?;
+            Ok::<_, CellsError>((
+                cell.name().to_string(),
+                cell.v2().expect("allocated cell returns `Some`"),
+            ))
+        });
 
-        let cell = cells.allocate(cell_name, cell_spec).await?;
+        let (cell_name, cgroup_v2) = allocation.await.map_err(|error| {
+            CellsServiceError::Io(std::io::Error::other(format!(
+                "cell allocation task failed: {error}"
+            )))
+        })??;
 
-        Ok(CellServiceAllocateResponse {
-            cell_name: cell.name().to_string(),
-            cgroup_v2: cell.v2().expect("allocated cell returns `Some`"),
-        })
+        Ok(CellServiceAllocateResponse { cell_name, cgroup_v2 })
     }
 
     /// Frees a cell.
@@ -590,10 +610,13 @@ mod tests {
         let _ = AURAED_RUNTIME.set(AuraedRuntime::default());
 
         // Create a new instance of CellService for testing
-        let service = CellService::new(ObserveService::new(
-            LogChannel::new(String::from("test")),
-            (None, None, None),
-        ));
+        let service = CellService::new(
+            ObserveService::new(
+                LogChannel::new(String::from("test")),
+                (None, None, None),
+            ),
+            None,
+        );
 
         // Allocate a parent cell for testing
         let parent_cell_name = format!("ae-test-{}", uuid::Uuid::new_v4());
@@ -693,7 +716,7 @@ mod tests {
             LogChannel::new(String::from("test")),
             (None, None, None),
         );
-        let service = CellService::new(observe_service.clone());
+        let service = CellService::new(observe_service.clone(), None);
 
         let executable_name = format!("exec-{}", uuid::Uuid::new_v4().simple());
 
