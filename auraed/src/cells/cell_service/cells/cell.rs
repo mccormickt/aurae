@@ -161,8 +161,6 @@ impl Cell {
     /// Sends a [SIGKILL] to the [NestedAuraed], and deletes the underlying cgroup.
     /// The [Cell::state] will be set to [CellState::Freed] regardless of it's state prior to this call.
     /// A [Cell] should never be reused once in the [CellState::Freed] state.
-    ///
-    /// Stays synchronous so [`Drop`] can call it.
     pub fn kill(&mut self) -> Result<()> {
         if let CellState::Allocated { cgroup, nested_auraed, children } =
             &mut self.state
@@ -179,6 +177,32 @@ impl Cell {
         // set cell state to freed, independent of the current state
         self.state = CellState::Freed;
         Ok(())
+    }
+
+    /// Sends SIGKILL to the subtree without waiting; see [`Self::reap_kill_for_drop`].
+    pub(super) fn signal_kill_for_drop(&mut self) {
+        if let CellState::Allocated { nested_auraed, children, .. } =
+            &mut self.state
+        {
+            children.signal_kill_for_drop();
+            let _best_effort = nested_auraed.signal_kill();
+        }
+    }
+
+    /// Reaps the subtree until `deadline`, then deletes the cgroup and marks
+    /// the cell freed. Errors are ignored because Drop cannot report them.
+    pub(super) fn reap_kill_for_drop(&mut self, deadline: Instant) {
+        if let CellState::Allocated { cgroup, nested_auraed, children } =
+            &mut self.state
+        {
+            children.reap_kill_for_drop(deadline);
+            if nested_auraed.reap_blocking_until(deadline).is_ok() {
+                let _best_effort = cgroup.delete();
+            }
+        }
+
+        // Disarm Cell::drop even when the shared deadline expired.
+        self.state = CellState::Freed;
     }
 
     pub fn client_socket(&self) -> Result<AuraeSocket> {
@@ -207,6 +231,17 @@ impl Cell {
         };
 
         Some(cgroup.v2())
+    }
+
+    /// Returns the host PID of the cell's nested `auraed` process, or `None`
+    /// if the cell is not currently allocated.
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> Option<i32> {
+        let CellState::Allocated { nested_auraed, .. } = &self.state else {
+            return None;
+        };
+
+        Some(nested_auraed.pid().as_raw())
     }
 }
 
@@ -267,8 +302,9 @@ impl Drop for Cell {
     /// but cache reconciliation may result in a drop in other circumstances.
     /// Here we have a chance to clean up, no matter the circumstance.
     fn drop(&mut self) {
-        // We use kill here to be aggressive in cleaning up if anything has been left behind.
-        let _best_effort = self.kill();
+        let deadline = Instant::now() + super::nested_auraed::REAP_TIMEOUT;
+        self.signal_kill_for_drop();
+        self.reap_kill_for_drop(deadline);
     }
 }
 

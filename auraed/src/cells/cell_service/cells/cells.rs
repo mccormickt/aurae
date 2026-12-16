@@ -16,6 +16,7 @@
 use super::{Cell, CellName, CellSpec, CellsError, Result, cgroups::Cgroup};
 use crate::cells::cell_service::cells::cells_cache::CellsCache;
 use std::collections::HashMap;
+use std::time::Instant;
 use tracing::warn;
 
 type Cache = HashMap<CellName, Cell>;
@@ -35,7 +36,7 @@ pub struct Cells {
 
 impl Cells {
     pub fn new(parent: CellName) -> Self {
-        Self { parent: Some(parent), ..Self::default() }
+        Self { parent: Some(parent), cache: Cache::default() }
     }
 
     /// If `cell_name` does not sit directly under our `parent`, return the
@@ -252,6 +253,30 @@ impl Cells {
             })
             .collect()
     }
+
+    /// Sends SIGKILL to every cell without waiting; see [`Self::reap_kill_for_drop`].
+    pub(super) fn signal_kill_for_drop(&mut self) {
+        for cell in self.cache.values_mut() {
+            cell.signal_kill_for_drop();
+        }
+    }
+
+    /// Reaps every cell against one shared `deadline`, then empties the cache.
+    pub(super) fn reap_kill_for_drop(&mut self, deadline: Instant) {
+        for cell in self.cache.values_mut() {
+            cell.reap_kill_for_drop(deadline);
+        }
+        self.cache.clear();
+    }
+}
+
+impl Drop for Cells {
+    /// Signals all cells first so their reaps overlap within one timeout.
+    fn drop(&mut self) {
+        let deadline = Instant::now() + super::nested_auraed::REAP_TIMEOUT;
+        self.signal_kill_for_drop();
+        self.reap_kill_for_drop(deadline);
+    }
 }
 
 impl CellsCache for Cells {
@@ -318,6 +343,16 @@ mod tests {
             std::fs::read_to_string(memory_max).expect("read memory.max");
         assert_eq!(applied.trim(), limit.to_string());
         assert!(cells.cache.contains_key(&cell_name));
+        let pid = cells.cache[&cell_name].pid().expect("allocated PID");
+        drop(cells);
+        assert_eq!(
+            nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(pid),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+            ),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        assert!(!Cgroup::exists(&cell_name));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
