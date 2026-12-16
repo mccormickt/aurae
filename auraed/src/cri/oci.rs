@@ -52,7 +52,6 @@ use oci_spec::runtime::{
     LinuxCapabilitiesBuilder, MountBuilder, ProcessBuilder, RootBuilder, Spec,
     SpecBuilder, UserBuilder,
 };
-use proto::cri::PodSandboxConfig;
 use std::collections::{HashMap, HashSet};
 
 pub struct AuraeOCIBuilder {
@@ -259,14 +258,6 @@ impl AuraeOCIBuilder {
         }
     }
 
-    pub fn overload_pod_sandbox_config(
-        self,
-        _config: PodSandboxConfig,
-    ) -> AuraeOCIBuilder {
-        // TODO Map the Linux security context, mounts, ports, etc to the OCI spec
-        // Appends the current pod config to the SpecBuilder
-        self
-    }
     pub fn build(self) -> Result<Spec, OciSpecError> {
         self.spec_builder.build()
     }

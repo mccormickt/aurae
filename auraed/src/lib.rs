@@ -71,10 +71,18 @@ use crate::ebpf::{
 pub use crate::init::network::endpoint::NetworkConfig;
 pub use crate::init::network::ipam::IpamConfig;
 use crate::{
-    cells::CellService, cri::oci::AuraeOCIBuilder,
-    cri::runtime_service::RuntimeService, discovery::DiscoveryService,
-    init::Context as AuraeContext, init::SocketStream, init::network::Network,
-    logging::log_channel::LogChannel, observe::ObserveService,
+    cells::CellService,
+    cri::oci::AuraeOCIBuilder,
+    cri::{
+        image_service::ImageService, launcher::Launcher,
+        runtime_service::RuntimeService,
+    },
+    discovery::DiscoveryService,
+    init::Context as AuraeContext,
+    init::SocketStream,
+    init::network::Network,
+    logging::log_channel::LogChannel,
+    observe::ObserveService,
     spawn::spawn_auraed_oci_to,
 };
 use anyhow::{Context, anyhow};
@@ -82,7 +90,10 @@ use aurae_ebpf_shared::{ForkedProcess, ProcessExit, Signal};
 use once_cell::sync::OnceCell;
 use proto::{
     cells::cell_service_server::CellServiceServer,
-    cri::runtime_service_server::RuntimeServiceServer,
+    cri::{
+        image_service_server::ImageServiceServer,
+        runtime_service_server::RuntimeServiceServer,
+    },
     discovery::discovery_service_server::DiscoveryServiceServer,
     observe::observe_service_server::ObserveServiceServer,
     vms::vm_service_server::VmServiceServer,
@@ -137,14 +148,6 @@ pub struct AuraedRuntime {
 }
 
 impl AuraedRuntime {
-    pub(crate) fn bundles_dir(&self) -> PathBuf {
-        self.runtime_dir.join("bundles")
-    }
-
-    pub(crate) fn pods_dir(&self) -> PathBuf {
-        self.runtime_dir.join("pods")
-    }
-
     pub(crate) fn default_socket_address(&self) -> PathBuf {
         self.runtime_dir.join("aurae.sock")
     }
@@ -335,16 +338,6 @@ pub async fn run(
             .set_serving::<ObserveServiceServer<ObserveService>>()
             .await;
 
-        // let pod_service = PodService::new(self.runtime_dir.clone());
-        // let pod_service_server = PodServiceServer::new(pod_service.clone());
-        // health_reporter.set_serving::<PodServiceServer<PodService>>().await;
-        let runtime_service = RuntimeService::new();
-        let runtime_service_server =
-            RuntimeServiceServer::new(runtime_service.clone());
-        health_reporter
-            .set_serving::<RuntimeServiceServer<RuntimeService>>()
-            .await;
-
         // VMs are hosted by any auraed that has a `Network`: the host
         // daemon for host VMs, and a nested auraed (seeded above) for VMs
         // inside its cell. `cell_name`-scoped requests are proxied from the
@@ -359,6 +352,34 @@ pub async fn run(
         );
         let vm_service_server = VmServiceServer::new(vm_service.clone());
         health_reporter.set_serving::<VmServiceServer<VmService>>().await;
+
+        let (runtime_service, image_service) =
+            if context == AuraeContext::Daemon {
+                let store = std::sync::Arc::new(images::ImageStore::open(
+                    runtime.library_dir.clone(),
+                    runtime.runtime_dir.clone(),
+                )?);
+                let launcher = Launcher::new(
+                    cell_service.clone(),
+                    vm_service.clone(),
+                    runtime.library_dir.clone(),
+                );
+                health_reporter
+                    .set_serving::<RuntimeServiceServer<RuntimeService>>()
+                    .await;
+                health_reporter
+                    .set_serving::<ImageServiceServer<ImageService>>()
+                    .await;
+                (
+                    Some(RuntimeServiceServer::new(RuntimeService::new(
+                        store.clone(),
+                        launcher,
+                    ))),
+                    Some(ImageServiceServer::new(ImageService::new(store))),
+                )
+            } else {
+                (None, None)
+            };
 
         let graceful_shutdown = graceful_shutdown::GracefulShutdown::new(
             health_reporter,
@@ -376,8 +397,8 @@ pub async fn run(
                 .add_service(cell_service_server)
                 .add_service(discovery_service_server)
                 .add_service(observe_service_server)
-                // .add_service(pod_service_server)
-                .add_service(runtime_service_server)
+                .add_optional_service(runtime_service)
+                .add_optional_service(image_service)
                 .add_service(vm_service_server)
                 .serve_with_incoming_shutdown(socket_stream, async {
                     let mut graceful_shutdown_signal = graceful_shutdown_signal;
@@ -431,6 +452,14 @@ pub async fn run(
             .await;
     match stream {
         SocketStream::Tcp(stream) => {
+            if context == AuraeContext::Pid1 {
+                let cmdline =
+                    tokio::fs::read_to_string("/proc/cmdline").await?;
+                if cmdline.split_whitespace().any(|arg| arg == "aurae.pod=1") {
+                    cri::serve_pod(runtime, stream, &cmdline).await?;
+                    return Ok(());
+                }
+            }
             inner(
                 runtime,
                 context,

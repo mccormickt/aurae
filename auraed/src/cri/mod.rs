@@ -42,10 +42,16 @@
  *                                                                            *
 \* -------------------------------------------------------------------------- */
 
+mod delivery;
+mod guest;
 pub mod image_service;
+pub mod launcher;
 pub mod oci;
 pub mod runtime_service;
 
-mod error;
 mod sandbox;
 mod sandbox_cache;
+
+use delivery::deliver;
+use guest::provision;
+pub(crate) use guest::serve_pod;
