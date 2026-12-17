@@ -282,12 +282,32 @@ mod tests {
         use nix::sched::{CloneFlags, unshare};
         use nix::sys::wait::{Id, WaitPidFlag, waitid};
 
+        // Keep the mount namespace and the runtime singleton private to this test.
+        const CHILD: &str = "AURAE_TEST_NO_PROCFS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(
+                std::env::current_exe().expect("test binary"),
+            )
+            .args(["failed_exec_reaps_child_without_procfs", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .expect("run isolated test");
+            assert!(status.success(), "isolated test failed: {status}");
+            return;
+        }
+
         skip_if_not_root!("failed_exec_reaps_child_without_procfs");
         skip_if_seccomp!("failed_exec_reaps_child_without_procfs");
-        let _ = AURAED_RUNTIME.set(AuraedRuntime::default());
+        let dir = tempfile::tempdir().expect("empty directory");
+        AURAED_RUNTIME
+            .set(AuraedRuntime {
+                auraed: crate::AuraedPath::from_path(
+                    dir.path().join("missing-auraed"),
+                ),
+                ..Default::default()
+            })
+            .expect("isolated runtime");
 
-        // Isolate this thread's mounts and working directory. The test runtime
-        // resolves the relative executable name `auraed` in an empty directory.
         unshare(CloneFlags::CLONE_NEWNS).expect("private mount namespace");
         mount(
             None::<&str>,
@@ -298,8 +318,6 @@ mod tests {
         )
         .expect("private mounts");
         umount2("/proc", MntFlags::MNT_DETACH).expect("hide procfs");
-        let dir = tempfile::tempdir().expect("empty directory");
-        std::env::set_current_dir(dir.path()).expect("change directory");
 
         let name = CellName::random_for_tests();
         let mut cell = Cell::new(name.clone(), CellSpec::new_for_tests());
