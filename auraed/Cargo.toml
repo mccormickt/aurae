@@ -84,6 +84,7 @@ hypervisor = { git = "https://github.com/cloud-hypervisor/cloud-hypervisor", tag
     "kvm",
 ] }
 net_util = { git = "https://github.com/cloud-hypervisor/cloud-hypervisor", tag = "v54.1" }
+block = { git = "https://github.com/cloud-hypervisor/cloud-hypervisor", tag = "v54.1" }
 vmm-sys-util = "0.15.0"
 seccompiler = "0.5.0"
 

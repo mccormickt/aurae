@@ -218,7 +218,7 @@ impl From<MountSpec> for vmm::vm_config::DiskConfig {
             queue_affinity: None,
             backing_files: false,
             sparse: true,
-            image_type: Default::default(),
+            image_type: block::ImageType::Raw,
             lock_granularity: Default::default(),
             guest_block_size: None,
         }
@@ -511,6 +511,7 @@ mod tests {
         let cfg: vmm::vm_config::DiskConfig = spec.into();
         assert_eq!(cfg.path.as_deref(), Some(std::path::Path::new("/x/y.raw")));
         assert!(cfg.readonly);
+        assert_eq!(cfg.image_type, block::ImageType::Raw);
     }
 
     /// `VmSpec` → `VmConfig` round-trips CPU, memory, kernel, payload,

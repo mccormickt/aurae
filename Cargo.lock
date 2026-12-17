@@ -234,6 +234,7 @@ dependencies = [
  "aurae-ebpf-shared",
  "aya",
  "backoff",
+ "block",
  "bytes",
  "chrono",
  "clap",
