@@ -301,9 +301,22 @@ mod tests {
 
         let cell_name = CellName::random_for_tests();
         let cell = CellSpec::new_for_tests();
+        let limit = cell
+            .cgroup_spec
+            .memory
+            .as_ref()
+            .and_then(|m| m.max)
+            .expect("test cell memory limit");
 
         let _ =
             cells.allocate(cell_name.clone(), cell).await.expect("allocate");
+        let memory_max =
+            std::path::Path::new(libcgroups::common::DEFAULT_CGROUP_ROOT)
+                .join(cell_name.as_inner())
+                .join("memory.max");
+        let applied =
+            std::fs::read_to_string(memory_max).expect("read memory.max");
+        assert_eq!(applied.trim(), limit.to_string());
         assert!(cells.cache.contains_key(&cell_name));
     }
 

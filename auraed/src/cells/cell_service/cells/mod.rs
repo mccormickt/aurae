@@ -55,7 +55,7 @@ impl CellSpec {
                     min: None,
                     low: None,
                     high: None,
-                    max: Some(Limit::new(1000000)),
+                    max: Some(Limit::new(128 * 1024 * 1024)),
                 }),
             },
             iso_ctl: IsolationControls {
