@@ -80,11 +80,12 @@ async fn cell_isolated_network_guard_must_count_and_block_spoof() {
     let stats_map = find_stats_map(cell_a.ifindex)
         .expect("no CELL_STATS map contains the ifindex of cell A");
     assert!(
-        stats_sum(stats_map, cell_b.ifindex).is_some(),
+        map_contains_stats(&stats_map, cell_b.ifindex),
         "cells landed in different CELL_STATS maps; multiple guarded \
          daemons running?"
     );
-    let base_a = stats_sum(stats_map, cell_a.ifindex).expect("cell A stats");
+    let stats_a = || stats_sum(&stats_map, cell_a.ifindex);
+    let base_a = stats_a();
 
     // Cell A pings cell B. The guard accepts the source of A and counts the
     // echo requests in `passed`. The nft forward chain then drops them,
@@ -108,10 +109,7 @@ async fn cell_isolated_network_guard_must_count_and_block_spoof() {
     wait_for_nonempty_file(&blocked_path, Duration::from_secs(15)).await;
     poll_until(
         "the guard to count the cell-to-cell pings (A.passed >= +3)",
-        || {
-            let a = stats_sum(stats_map, cell_a.ifindex).unwrap_or_default();
-            a.passed >= base_a.passed + 3
-        },
+        || stats_a().passed >= base_a.passed + 3,
     )
     .await;
 
@@ -129,8 +127,7 @@ async fn cell_isolated_network_guard_must_count_and_block_spoof() {
     // the packets before the host stack, thus `passed` does not increase.
     // The count is a minimum, because the kernel can send MLD reports for
     // the new address, and those have a source outside the prefix too.
-    let spoof_base = stats_sum(stats_map, cell_a.ifindex)
-        .expect("cell A stats before spoof");
+    let spoof_base = stats_a();
     let exec_name = format!("spoof-{}", uuid::Uuid::new_v4());
     let req = CellServiceStartRequestBuilder::new()
         .cell_name(cell_a.name.clone())
@@ -145,14 +142,10 @@ async fn cell_isolated_network_guard_must_count_and_block_spoof() {
 
     poll_until(
         "the guard to drop the spoofed pings (spoof_dropped >= +2)",
-        || {
-            let a = stats_sum(stats_map, cell_a.ifindex).unwrap_or_default();
-            a.spoof_dropped >= spoof_base.spoof_dropped + 2
-        },
+        || stats_a().spoof_dropped >= spoof_base.spoof_dropped + 2,
     )
     .await;
-    let after_spoof =
-        stats_sum(stats_map, cell_a.ifindex).expect("cell A stats after spoof");
+    let after_spoof = stats_a();
     assert_eq!(
         after_spoof.passed, spoof_base.passed,
         "a spoofed packet must not reach the host stack"
@@ -179,7 +172,8 @@ async fn cell_isolated_network_guard_must_count_and_block_spoof() {
     }
     poll_until("the BPF entries of the freed cells to be removed", || {
         [cell_a.ifindex, cell_b.ifindex].iter().all(|ifindex| {
-            !map_contains_config(*ifindex) && !map_contains_stats(*ifindex)
+            !map_contains_config(*ifindex)
+                && !map_contains_stats(&stats_map, *ifindex)
         })
     })
     .await;
@@ -265,35 +259,32 @@ fn map_contains_config(ifindex: u32) -> bool {
         .any(|map_id| config_entry(map_id, ifindex).is_some())
 }
 
-/// Add the per-CPU stats of one cell. The function returns `None` if the
-/// map has no entry for the ifindex. The test also uses this result to find
-/// the correct `CELL_STATS` map.
-fn stats_sum(map_id: u32, ifindex: u32) -> Option<CellNetStats> {
-    let data = MapData::from_id(map_id).ok()?;
-    let map = PerCpuHashMap::<MapData, u32, CellNetStats>::try_from(
-        Map::PerCpuHashMap(data),
-    )
-    .ok()?;
-    let values = map.get(&ifindex, 0).ok()?;
+type StatsMap = PerCpuHashMap<MapData, u32, CellNetStats>;
+
+fn stats_sum(map: &StatsMap, ifindex: u32) -> CellNetStats {
+    let values = map.get(&ifindex, 0).expect("read CELL_STATS");
     let mut total = CellNetStats::default();
     for v in values.iter() {
         total.spoof_dropped += v.spoof_dropped;
         total.passed += v.passed;
         total.other_dropped += v.other_dropped;
     }
-    Some(total)
+    total
 }
 
-fn map_contains_stats(ifindex: u32) -> bool {
-    map_ids("CELL_STATS")
-        .into_iter()
-        .any(|map_id| stats_sum(map_id, ifindex).is_some())
+fn map_contains_stats(map: &StatsMap, ifindex: u32) -> bool {
+    // Aya 0.13.1 returns zeroed per-CPU values for a missing key.
+    map.keys().any(|key| key.expect("enumerate CELL_STATS") == ifindex)
 }
 
-fn find_stats_map(ifindex: u32) -> Option<u32> {
+fn find_stats_map(ifindex: u32) -> Option<StatsMap> {
     map_ids("CELL_STATS")
         .into_iter()
-        .find(|id| stats_sum(*id, ifindex).is_some())
+        .filter_map(|id| {
+            let data = MapData::from_id(id).ok()?;
+            StatsMap::try_from(Map::PerCpuHashMap(data)).ok()
+        })
+        .find(|map| map_contains_stats(map, ifindex))
 }
 
 /// Poll `condition` until it is true or `POLL_TIMEOUT` ends.

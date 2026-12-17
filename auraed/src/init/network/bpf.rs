@@ -205,10 +205,6 @@ impl CellNetGuard {
         ifindex: u32,
         link: Option<SchedClassifierLink>,
     ) -> Result<(), CellGuardError> {
-        // A drop of the link closes its fd, and the kernel detaches the
-        // program from the device.
-        drop(link);
-
         // Recover from a poisoned lock. The map handles are still valid,
         // and a skipped removal would leak the entries of this cell.
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| {
@@ -220,32 +216,32 @@ impl CellNetGuard {
         });
         let GuardInner { config, stats, .. } = &mut *inner;
 
-        match stats.get(&ifindex, 0) {
-            Ok(values) => {
-                let total = sum_stats(&values);
-                info!(
-                    "Cell-net guard final stats for ifindex {ifindex}: \
-                     spoof_dropped={}, passed={}, other_dropped={}",
-                    total.spoof_dropped, total.passed, total.other_dropped
-                );
+        // Only the first attempt owns the link. On retry the stats key
+        // may be gone, which Aya 0.13.1 reports as all-zero counters.
+        if let Some(link) = link {
+            drop(link);
+            match stats.get(&ifindex, 0) {
+                Ok(values) => {
+                    let total = sum_stats(&values);
+                    info!(
+                        "Cell-net guard final stats for ifindex {ifindex}: \
+                         spoof_dropped={}, passed={}, other_dropped={}",
+                        total.spoof_dropped, total.passed, total.other_dropped
+                    );
+                }
+                Err(e) => warn!(
+                    "Failed to read final {MAP_STATS} values for ifindex \
+                     {ifindex}: {e}"
+                ),
             }
-            Err(MapError::KeyNotFound) => {}
-            Err(e) => warn!(
-                "Failed to read final {MAP_STATS} values for ifindex \
-                 {ifindex}: {e}"
-            ),
         }
 
         // Try both removals even if the first fails. A successful removal
         // is treated as complete on a later retry.
         let config_result = remove_if_present(config.remove(&ifindex));
         let stats_result = remove_if_present(stats.remove(&ifindex));
-        if let Err(e) = config_result {
-            return Err(e.into());
-        }
-        if let Err(e) = stats_result {
-            return Err(e.into());
-        }
+        config_result?;
+        stats_result?;
         Ok(())
     }
 }
@@ -266,6 +262,11 @@ fn sum_stats(values: &PerCpuValues<CellNetStats>) -> CellNetStats {
 fn remove_if_present(result: Result<(), MapError>) -> Result<(), MapError> {
     match result {
         Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
+        Err(MapError::SyscallError(e))
+            if e.io_error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -289,5 +290,26 @@ fn attach_ingress(
 fn remove_map_entry(result: Result<(), MapError>, map: &str, key: u32) {
     if let Err(e) = result {
         error!("Failed to remove key {key} from {map}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_retry_accepts_only_missing_keys() {
+        let delete_error = |errno| {
+            MapError::SyscallError(aya::sys::SyscallError {
+                call: "bpf_map_delete_elem",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            })
+        };
+        assert!(
+            remove_if_present(Err(delete_error(nix::libc::ENOENT))).is_ok()
+        );
+        assert!(
+            remove_if_present(Err(delete_error(nix::libc::EPERM))).is_err()
+        );
     }
 }
