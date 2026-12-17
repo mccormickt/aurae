@@ -12,7 +12,10 @@
  * Copyright 2022 - 2024, the aurae contributors                              *
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
+use nix::unistd::{AccessFlags, access};
+use std::env;
 use std::fmt::{Display, Formatter};
+use std::io;
 use std::path::PathBuf;
 
 const PROC_SELF_EXE: &str = "/proc/self/exe";
@@ -49,11 +52,29 @@ impl Default for AuraedPath {
 }
 
 impl TryFrom<AuraedPath> for PathBuf {
-    type Error = std::io::Error;
+    type Error = io::Error;
 
-    /// Can fail when relying on reading the symbolic link from /proc/self/exe, which is the default behavior.
+    /// Resolve bare names before clone3. The child can only call execv.
     fn try_from(value: AuraedPath) -> Result<Self, Self::Error> {
         match value.0 {
+            Some(name) if name.file_name() == Some(name.as_os_str()) => {
+                let path = env::var_os("PATH")
+                    .unwrap_or_else(|| "/bin:/usr/bin".into());
+                env::split_paths(&path)
+                    .map(|dir| dir.join(&name))
+                    .find(|p| {
+                        p.is_file() && access(p, AccessFlags::X_OK).is_ok()
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "{} not executable in PATH",
+                                name.display()
+                            ),
+                        )
+                    })
+            }
             Some(p) => Ok(p),
             None => std::fs::read_link(PROC_SELF_EXE),
         }
@@ -66,5 +87,26 @@ impl Display for AuraedPath {
             Some(path) => path.display().fmt(f),
             None => std::fmt::Display::fmt(PROC_SELF_EXE, f),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bare_names_use_path() -> std::io::Result<()> {
+        let shell = PathBuf::try_from(AuraedPath::from_path("sh"))?;
+        assert!(shell.is_file(), "expected a resolved executable: {shell:?}");
+        let explicit = PathBuf::try_from(AuraedPath::from_path("./sh"))?;
+        assert_eq!(explicit, PathBuf::from("./sh"));
+        let missing = PathBuf::try_from(AuraedPath::from_path(
+            "auraed-missing-executable",
+        ));
+        assert_eq!(
+            missing.expect_err("missing binary").kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
     }
 }

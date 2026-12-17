@@ -64,8 +64,7 @@ impl NestedAuraed {
 
         let client_socket = AuraeSocket::Path(socket_path.clone().into());
 
-        let auraed_path: PathBuf =
-            auraed_runtime.auraed.clone().try_into().expect("path to auraed");
+        let auraed_path = PathBuf::try_from(auraed_runtime.auraed.clone())?;
 
         // Pre-allocate program path and argv CStrings before clone3 so the
         // CLONE_VFORK child performs no heap allocations.
