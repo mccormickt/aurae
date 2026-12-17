@@ -74,6 +74,8 @@ pub enum NetworkError {
     ErrorAddingAddress { iface: String, ip: Ipv6Net, source: rtnetlink::Error },
     #[error("Failed to set link up for device `{iface}`: {source}")]
     ErrorSettingLinkUp { iface: String, source: rtnetlink::Error },
+    #[error("Failed to set alias on link `{iface}`: {source}")]
+    ErrorSettingLinkAlias { iface: String, source: rtnetlink::Error },
     #[error("Error adding route to `{route}` for device `{iface}`: {source}")]
     ErrorAddingRoute { iface: String, route: Ipv6Net, source: rtnetlink::Error },
     #[error("Failed to enable IP forwarding ({family}): {msg}")]
@@ -329,7 +331,7 @@ pub(crate) mod testutil {
     use super::netlink::get_link_index;
     use super::{Handle, Ipv6Net};
     use futures::stream::TryStreamExt;
-    use netlink_packet_route::link::{LinkAttribute, NetkitMode, NetkitPolicy};
+    use netlink_packet_route::link::{NetkitMode, NetkitPolicy};
     use netlink_packet_route::route::{RouteAddress, RouteAttribute};
     use rtnetlink::{LinkNetkit, RouteMessageBuilder};
     use std::net::Ipv6Addr;
@@ -339,23 +341,9 @@ pub(crate) mod testutil {
         primary: &str,
         peer: &str,
     ) {
-        create_test_pair_with_alias(handle, primary, peer, None).await;
-    }
-
-    pub(crate) async fn create_test_pair_with_alias(
-        handle: &Handle,
-        primary: &str,
-        peer: &str,
-        alias: Option<&str>,
-    ) {
-        let mut pair = LinkNetkit::new(primary, peer, NetkitMode::L3)
+        let pair = LinkNetkit::new(primary, peer, NetkitMode::L3)
             .policy(NetkitPolicy::Pass)
             .peer_policy(NetkitPolicy::Pass);
-        if let Some(alias) = alias {
-            pair = pair.append_extra_attribute(LinkAttribute::IfAlias(
-                alias.to_string(),
-            ));
-        }
         handle
             .link()
             .add(pair.build())

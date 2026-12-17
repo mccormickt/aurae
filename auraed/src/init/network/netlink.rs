@@ -149,6 +149,20 @@ pub(super) async fn set_link_up(
     Ok(())
 }
 
+/// Linux can ignore IFLA_IFALIAS on creation. Set it on the existing link.
+pub(super) async fn set_link_alias(
+    handle: &Handle,
+    iface: &str,
+    alias: &str,
+) -> Result<(), NetworkError> {
+    let msg = LinkUnspec::new_with_name(iface)
+        .append_extra_attribute(LinkAttribute::IfAlias(alias.to_owned()))
+        .build();
+    handle.link().set(msg).execute().await.map_err(|source| {
+        NetworkError::ErrorSettingLinkAlias { iface: iface.to_owned(), source }
+    })
+}
+
 /// Rename a link with a known index. The function sends `RTM_SETLINK` with
 /// a new `IFLA_IFNAME`. A rename does not change the ifindex. the
 /// index of the caller stays valid.

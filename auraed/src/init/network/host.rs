@@ -342,7 +342,7 @@ pub(super) fn is_cell_primary_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::netlink::get_link_index;
+    use super::super::netlink::{get_link_index, set_link_alias};
     use super::super::testutil::*;
     use super::super::{Network, ipam::IpamConfig};
     use super::*;
@@ -400,21 +400,14 @@ mod tests {
         let bystander = format!("tst-{}", &suffix[..8]);
         let bystander_peer = format!("{bystander}-p");
 
-        create_test_pair_with_alias(
-            handle,
-            &owned,
-            &owned_peer,
-            Some(CELL_INTERFACE_ALIAS),
-        )
-        .await;
+        create_test_pair(handle, &owned, &owned_peer).await;
         create_test_pair(handle, &unmarked, &unmarked_peer).await;
-        create_test_pair_with_alias(
-            handle,
-            &bystander,
-            &bystander_peer,
-            Some(CELL_INTERFACE_ALIAS),
-        )
-        .await;
+        create_test_pair(handle, &bystander, &bystander_peer).await;
+        for name in [&owned, &bystander] {
+            set_link_alias(handle, name, CELL_INTERFACE_ALIAS)
+                .await
+                .expect("mark test interface");
+        }
 
         network.cleanup_leftover_cell_interfaces().await.expect("cleanup");
 
